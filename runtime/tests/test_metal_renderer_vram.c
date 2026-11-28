@@ -10,6 +10,7 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <CoreVideo/CoreVideo.h>
 #include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -120,6 +121,72 @@ static void script(const Ops *o, int scale, int slot, uint32_t seed) {
 
 static void sw_mask(int set, int check) { sw_set_mask_bits(set, check); }
 
+static void capture_present(CVPixelBufferRef surface, int x, int y, int w, int h,
+                            int out_w, int out_h, int aa, uint32_t *pixels) {
+    int got_w = 0, got_h = 0;
+    assert(metal_renderer_present_direct(0, x, y, w, h, out_w, out_h, aa, 0,
+                                         &got_w, &got_h));
+    assert(got_w == out_w && got_h == out_h);
+    assert(CVPixelBufferLockBaseAddress(surface, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess);
+    const uint8_t *base = CVPixelBufferGetBaseAddress(surface);
+    const size_t pitch = CVPixelBufferGetBytesPerRow(surface);
+    for (int row = 0; row < out_h; row++)
+        memcpy(pixels + (size_t)row * out_w, base + (size_t)row * pitch,
+               (size_t)out_w * sizeof *pixels);
+    const uint32_t *pad = (const uint32_t *)(base + (size_t)out_h * pitch);
+    for (int col = 0; col < out_w; col++) assert(pad[col] == 0xff000000u);
+    CVPixelBufferUnlockBaseAddress(surface, kCVPixelBufferLock_ReadOnly);
+}
+
+static void test_present(const GpuRenderBackend *metal) {
+    /* The scanout crosses both VRAM edges. Downsampling an integer scale
+     * should recover the original texels, including those past the wrap. */
+    const uint16_t corners[] = {0x001f, 0x03e0, 0x7c00, 0x7fff};
+    metal->set_scale(4);
+    memset(vram, 0, sizeof vram);
+    metal->init(vram);
+    metal->vram_transfer_in(W - 1, H - 1, 2, 2, corners);
+    CVPixelBufferRef surface = metal_renderer_present_pixel_buffer(0, 96, 72);
+    assert(surface);
+    uint32_t wrapped[4];
+    capture_present(surface, W - 1, H - 1, 2, 2, 2, 2, 0, wrapped);
+    assert(wrapped[0] == 0xffff0000u && wrapped[1] == 0xff00ff00u);
+    assert(wrapped[2] == 0xff0000ffu && wrapped[3] == 0xffffffffu);
+
+    /* At 1x, FXAA softens a stair-stepped edge at the larger output size
+     * without affecting flat areas or writing back to guest VRAM. */
+    enum { SRC_W = 32, SRC_H = 24, OUT_W = 64, OUT_H = 48 };
+    uint16_t source[SRC_W * SRC_H], unchanged[SRC_W * SRC_H];
+    uint32_t off[SRC_W * SRC_H], filtered[OUT_W * OUT_H];
+    for (int y = 0; y < SRC_H; y++)
+        for (int x = 0; x < SRC_W; x++)
+            source[y * SRC_W + x] = y > 6 + x / 4 ? 0x7fff : 0;
+    metal->set_scale(1);
+    metal->init(vram);
+    metal->vram_transfer_in(0, 0, SRC_W, SRC_H, source);
+    capture_present(surface, 0, 0, SRC_W, SRC_H, SRC_W, SRC_H, 0, off);
+    for (int i = 0; i < SRC_W * SRC_H; i++)
+        assert(off[i] == (source[i] ? 0xffffffffu : 0xff000000u));
+    for (int aa = 1; aa <= 2; aa++) {
+        capture_present(surface, 0, 0, SRC_W, SRC_H, OUT_W, OUT_H, aa, filtered);
+        assert(filtered[0] == 0xff000000u && filtered[OUT_W * OUT_H - 1] == 0xffffffffu);
+        int mixed = 0;
+        for (int i = 0; i < OUT_W * OUT_H; i++) {
+            const uint32_t original = source[(i / OUT_W / 2) * SRC_W + (i % OUT_W / 2)]
+                ? 0xffffffffu : 0xff000000u;
+            if (filtered[i] != original) {
+                const int y = i / OUT_W, x = i % OUT_W;
+                assert(abs(y / 2 - (6 + x / 8)) <= 1);
+                mixed++;
+            }
+        }
+        printf("FXAA mode %d modified %d pixels\n", aa, mixed);
+        assert(mixed > 0);
+    }
+    metal->vram_transfer_out(0, 0, SRC_W, SRC_H, unchanged);
+    assert(memcmp(unchanged, source, sizeof source) == 0);
+}
+
 int main(void) {
     const GpuRenderBackend *metal = metal_backend_get();
     tracing = getenv("PSX_METAL_VRAM_TEST_TRACE") != NULL;
@@ -127,6 +194,7 @@ int main(void) {
         printf("SKIP no Metal device with read-write textures\n");
         return 77;
     }
+    test_present(metal);
     /* The software reference stops at SW_MAX_INTERNAL_SCALE (4). */
     static const int scales[] = {1, 2, 4};
     for (size_t si = 0; si < sizeof scales / sizeof scales[0]; ++si) {

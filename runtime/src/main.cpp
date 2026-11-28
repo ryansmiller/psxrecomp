@@ -2665,7 +2665,7 @@ static int ensure_sdl_present_texture(int min_width, int min_height) {
 static void direct_output_size(bool pin_43, uint32_t present_h, int *out_w, int *out_h) {
     *out_w = *out_h = 0;
     int ow = 0, oh = 0;
-    if (!sdl_renderer || !SDL_GetCurrentRenderOutputSize(sdl_renderer, &ow, &oh) ||
+    if (!sdl_renderer || !SDL_GetRenderOutputSize(sdl_renderer, &ow, &oh) ||
         ow <= 0 || oh <= 0 || g_logical_w <= 0)
         return;
     const int lh = 480 * g_video_scale;
@@ -10974,13 +10974,20 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
              * 4× — that preference is offline-only). */
 #ifdef PSX_METAL_RENDERER
             int out_w = 0, out_h = 0;
-            if (active_scale > 1 && sdl_texture_direct && sdl_renderer)
+            const bool metal_present = sdl_texture_direct && !di.depth24 &&
+                !game_view && !g_gl_active && !netplay_cpu_auth_gpu() &&
+                (active_scale > 1 || g_video_post_aa != GL_POST_AA_OFF);
+            if (metal_present) {
                 direct_output_size(pin_43, present_h, &out_w, &out_h);
-            if (active_scale > 1 && sdl_texture_direct && !game_view && !g_gl_active &&
-                !netplay_cpu_auth_gpu() &&
+                if (g_video_post_aa != GL_POST_AA_OFF && out_w > 0 && out_h > 0 &&
+                    ensure_sdl_present_texture(out_w, out_h + 1) != 0) {
+                    out_w = out_h = 0;
+                }
+            }
+            if (metal_present && sdl_texture_direct &&
                 metal_renderer_present_direct(sdl_direct_next, (int)di.display_x,
                                               (int)di.display_y, (int)present_w, (int)h,
-                                              out_w, out_h, g_video_post_aa,
+                                              out_w, out_h, g_video_post_aa, g_video_aa,
                                               &direct_w, &direct_h)) {
                 direct_present = true;
                 sdl_texture = sdl_direct_tex[sdl_direct_next];

@@ -157,7 +157,7 @@ static NSString *const k_source =
      * averages its whole footprint (area resolve) with bilinear taps
      * clamped to the display rect; below it, one bilinear tap. The c << 3
      * basis is widened to 8 bits as the display decode does. flags 1: clear
-     * the row under the image. */
+     * the row under the image, 4: use nearest for a single tap. */
     "struct Present { float2 origin, size; uint2 out; uint flags, pad; };\n"
     "kernel void resolve_present(texture2d<float> hr [[texture(0)]],\n"
     "                            texture2d<float, access::write> out [[texture(1)]],\n"
@@ -167,11 +167,13 @@ static NSString *const k_source =
     "        if ((p.flags & 1u) && g.y == p.out.y) out.write(float4(0.0, 0.0, 0.0, 1.0), g);\n"
     "        return;\n"
     "    }\n"
-    "    constexpr sampler sm(coord::pixel, filter::linear, address::clamp_to_edge);\n"
+    "    constexpr sampler sm(coord::normalized, filter::linear, address::repeat);\n"
+    "    constexpr sampler nearest(coord::normalized, filter::nearest, address::repeat);\n"
+    "    float2 rcp = 1.0 / float2(hr.get_width(), hr.get_height());\n"
     "    float2 fp = p.size / float2(p.out);\n"
     "    float2 lo = p.origin + 0.5, hi = p.origin + p.size - 0.5;\n"
     "    float4 c;\n"
-    "    if (fp.x > 1.25 || fp.y > 1.25) {\n"
+    "    if ((p.flags & 8u) != 0u) {\n"
     "        float2 nf = clamp(ceil(fp * 0.5), float2(1.0), float2(8.0));\n"
     "        int2 n = int2(nf);\n"
     "        float2 st = fp / nf;\n"
@@ -179,10 +181,11 @@ static NSString *const k_source =
     "        float4 acc = float4(0.0);\n"
     "        for (int j = 0; j < n.y; j++)\n"
     "            for (int i = 0; i < n.x; i++)\n"
-    "                acc += hr.sample(sm, clamp(base + float2(i, j) * st, lo, hi));\n"
+    "                acc += hr.sample(sm, clamp(base + float2(i, j) * st, lo, hi) * rcp, level(0.0));\n"
     "        c = acc / float(n.x * n.y);\n"
     "    } else {\n"
-    "        c = hr.sample(sm, clamp(p.origin + (float2(g) + 0.5) * fp, lo, hi));\n"
+    "        float2 uv = clamp(p.origin + (float2(g) + 0.5) * fp, lo, hi) * rcp;\n"
+    "        c = (p.flags & 4u) ? hr.sample(nearest, uv, level(0.0)) : hr.sample(sm, uv, level(0.0));\n"
     "    }\n"
     "    out.write(float4(min(c.rgb * (255.0 / 248.0), 1.0), 1.0), g);\n"
     "}\n"
@@ -201,9 +204,10 @@ static NSString *const k_source =
     "    float2 rcp = 1.0 / float2(src.get_width(), src.get_height());\n"
     "    float2 lim = float2(p.out) * rcp;\n"
     "    float2 v = (float2(g) + 0.5) * rcp;\n"
-    "    #define LS(q) fx_l(src.sample(sm, min(q, lim - 0.5 * rcp), level(0.0)).rgb)\n"
+    "    #define SAMPLE(q) src.sample(sm, clamp(q, 0.5 * rcp, lim - 0.5 * rcp), level(0.0)).rgb\n"
+    "    #define LS(q) fx_l(SAMPLE(q))\n"
     "    float3 cM = src.sample(sm, v, level(0.0)).rgb; float lM = fx_l(cM);\n"
-    "    float lN = LS(v + float2(0.0, rcp.y)), lS = LS(v - float2(0.0, rcp.y));\n"
+    "    float lN = LS(v - float2(0.0, rcp.y)), lS = LS(v + float2(0.0, rcp.y));\n"
     "    float lE = LS(v + float2(rcp.x, 0.0)), lW = LS(v - float2(rcp.x, 0.0));\n"
     "    float mx = max(lM, max(max(lN, lS), max(lE, lW)));\n"
     "    float mn = min(lM, min(min(lN, lS), min(lE, lW)));\n"
@@ -211,8 +215,8 @@ static NSString *const k_source =
     "    bool hq = (p.flags & 2u) != 0u;\n"
     "    float thr = hq ? 0.0417 : 0.0625;\n"
     "    if (range < max(thr, mx * 0.125)) { out.write(float4(cM, 1.0), g); return; }\n"
-    "    float lNE = LS(v + rcp), lSW = LS(v - rcp);\n"
-    "    float lNW = LS(v + float2(-rcp.x, rcp.y)), lSE = LS(v + float2(rcp.x, -rcp.y));\n"
+    "    float lNE = LS(v + float2(rcp.x, -rcp.y)), lSW = LS(v + float2(-rcp.x, rcp.y));\n"
+    "    float lNW = LS(v - rcp), lSE = LS(v + rcp);\n"
     "    float eH = abs(lNW + lNE - 2.0 * lN) + 2.0 * abs(lW + lE - 2.0 * lM) + abs(lSW + lSE - 2.0 * lS);\n"
     "    float eV = abs(lNW + lSW - 2.0 * lW) + 2.0 * abs(lN + lS - 2.0 * lM) + abs(lNE + lSE - 2.0 * lE);\n"
     "    bool horz = eH >= eV;\n"
@@ -220,10 +224,10 @@ static NSString *const k_source =
     "    float g1 = abs(l1 - lM), g2 = abs(l2 - lM);\n"
     "    bool neg = g1 >= g2;\n"
     "    float grad = 0.25 * max(g1, g2);\n"
-    "    float stp = horz ? rcp.y : rcp.x;\n"
+    "    float stp = horz ? -rcp.y : rcp.x;\n"
     "    float lLocal; if (neg) { stp = -stp; lLocal = 0.5 * (l1 + lM); } else lLocal = 0.5 * (l2 + lM);\n"
     "    float2 q0 = v; if (horz) q0.y += 0.5 * stp; else q0.x += 0.5 * stp;\n"
-    "    float2 off = horz ? float2(rcp.x, 0.0) : float2(0.0, rcp.y);\n"
+    "    float2 off = horz ? float2(rcp.x, 0.0) : float2(0.0, -rcp.y);\n"
     "    float2 p1 = q0 - off, p2 = q0 + off;\n"
     "    float e1 = LS(p1) - lLocal, e2 = LS(p2) - lLocal;\n"
     "    bool d1 = abs(e1) >= grad, d2 = abs(e2) >= grad;\n"
@@ -233,8 +237,8 @@ static NSString *const k_source =
     "        if (!d1) { p1 -= off * k; e1 = LS(p1) - lLocal; d1 = abs(e1) >= grad; }\n"
     "        if (!d2) { p2 += off * k; e2 = LS(p2) - lLocal; d2 = abs(e2) >= grad; }\n"
     "    }\n"
-    "    float dist1 = horz ? v.x - p1.x : v.y - p1.y;\n"
-    "    float dist2 = horz ? p2.x - v.x : p2.y - v.y;\n"
+    "    float dist1 = horz ? v.x - p1.x : p1.y - v.y;\n"
+    "    float dist2 = horz ? p2.x - v.x : v.y - p2.y;\n"
     "    bool near1 = dist1 < dist2; float dmin = min(dist1, dist2);\n"
     "    float len = dist1 + dist2;\n"
     "    bool mLess = (lM - lLocal) < 0.0;\n"
@@ -245,8 +249,9 @@ static NSString *const k_source =
     "    sp = (-2.0 * sp + 3.0) * sp * sp; sp = sp * sp * 0.75;\n"
     "    float fz = max(eo, sp);\n"
     "    float2 q = v; if (horz) q.y += fz * stp; else q.x += fz * stp;\n"
-    "    out.write(float4(src.sample(sm, q, level(0.0)).rgb, 1.0), g);\n"
+    "    out.write(float4(SAMPLE(q), 1.0), g);\n"
     "    #undef LS\n"
+    "    #undef SAMPLE\n"
     "}\n"
     /* Native VRAM from the image, as OpenGL's pack pass: each native pixel
      * is the top-left sample of its S x S block. */
@@ -1182,16 +1187,19 @@ static id<MTLTexture> present_mid(NSUInteger w, NSUInteger h) {
 }
 
 int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
-                                  int out_w, int out_h, int aa, int *img_w, int *img_h) {
+                                  int out_w, int out_h, int aa, int linear,
+                                  int *img_w, int *img_h) {
     if (index < 0 || index > 1 || !s_ready || !s_present_tex[index] || dw <= 0 || dh <= 0)
         return 0;
     id<MTLTexture> target = s_present_tex[index];
     const int S = s_scale;
     const int iw = dw * S, ih = dh * S;
     /* OpenGL resolves the area of a source more than 1.25x the output. */
-    const int resolve = out_w > 0 && out_h > 0 &&
+    const int has_output = out_w > 0 && out_h > 0;
+    const int area = S > 1 && has_output &&
         ((float)iw > 1.25f * (float)out_w || (float)ih > 1.25f * (float)out_h);
-    const int w = resolve ? out_w : iw, h = resolve ? out_h : ih;
+    const int w = has_output && (area || aa) ? out_w : iw;
+    const int h = has_output && (area || aa) ? out_h : ih;
     if ((NSUInteger)w > target.width || (NSUInteger)h > target.height) return 0;
     id<MTLTexture> first = target;
     if (aa) {
@@ -1199,9 +1207,10 @@ int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
         if (!first) return 0;
     }
     id<MTLComputeCommandEncoder> e = encoder();
-    if (resolve) {
+    if (w != iw || h != ih) {
+        const uint32_t flags = 1u | (linear ? 0u : 4u) | (area ? 8u : 0u);
         MetalPresent p = {{(float)((dx & (VRAM_W - 1)) * S), (float)((dy & (VRAM_H - 1)) * S)},
-                          {(float)iw, (float)ih}, {(uint32_t)w, (uint32_t)h}, 1u, 0u};
+                          {(float)iw, (float)ih}, {(uint32_t)w, (uint32_t)h}, flags, 0u};
         [e setComputePipelineState:s_resolve_present];
         [e setTexture:s_hr atIndex:0];
         [e setTexture:first atIndex:1];

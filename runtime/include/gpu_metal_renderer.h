@@ -28,12 +28,14 @@ void metal_renderer_finish(void);
  * NULL. The backend keeps ownership. present_direct writes display rect
  * (dx, dy, dw, dh) into surface `index` on the GPU and waits for it, with a
  * black row below. With out_w x out_h set and the internal image more than
- * 1.25x larger, it resolves the area to that size, as OpenGL presents; aa
- * 1 (fxaa) or 2 (fxaa_hq) then runs FXAA on the result. *img_w/*img_h get
- * the written size. Returns 0 when it cannot. */
+ * 1.25x larger at a higher internal scale, it resolves the area to that size.
+ * FXAA (aa=1) and FXAA HQ (aa=2) work at the output size when supplied.
+ * Linear selects the resampling filter outside the area resolve. The
+ * written size is returned in img_w and img_h. Returns 0 on failure. */
 void *metal_renderer_present_pixel_buffer(int index, int width, int height);
 int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
-                                  int out_w, int out_h, int aa, int *img_w, int *img_h);
+                                  int out_w, int out_h, int aa, int linear,
+                                  int *img_w, int *img_h);
 
 #ifdef __cplusplus
 }

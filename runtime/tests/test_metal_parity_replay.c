@@ -15,7 +15,9 @@
  * in the environment the software renderer replays instead, as a faithful
  * reference at 1x, 2x and 4x. PARITY_DIRECT=1 captures each Metal frame
  * through the direct-present surface (metal_renderer_present_direct) instead
- * of the readback; the digests must not change. */
+ * of the readback; without extra settings its digests must not change.
+ * Optionally set PARITY_OUTPUT=WIDTHxHEIGHT and PARITY_AA=0|1|2
+ * (off, FXAA, FXAA HQ) to exercise the GPU resize and post-AA passes. */
 #include <CoreVideo/CoreVideo.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -159,6 +161,17 @@ int main(int argc, char **argv) {
     const int software = which && strcmp(which, "software") == 0;
     const char *dflag = getenv("PARITY_DIRECT");
     const int direct = !software && dflag && strcmp(dflag, "1") == 0;
+    const char *output = getenv("PARITY_OUTPUT");
+    const char *antialias = getenv("PARITY_AA");
+    int out_w = 0, out_h = 0;
+    char extra;
+    if ((output && (!direct || sscanf(output, "%dx%d%c", &out_w, &out_h, &extra) != 2 ||
+                    out_w <= 0 || out_w > 16384 || out_h <= 0 || out_h >= 16384)) ||
+        (antialias && (!direct || antialias[0] < '0' || antialias[0] > '2' || antialias[1]))) {
+        fprintf(stderr, "FAIL PARITY_OUTPUT and PARITY_AA require PARITY_DIRECT=1 and valid values\n");
+        return 2;
+    }
+    const int aa = antialias ? antialias[0] - '0' : 0;
     const GpuRenderBackend *k = software ? &k_software : metal_backend_get();
     if (!k) { fprintf(stderr, "SKIP no Metal device\n"); return 77; }
 
@@ -183,7 +196,9 @@ int main(int argc, char **argv) {
     FILE *index = fopen(path, "w");
     if (!index) { fprintf(stderr, "FAIL cannot write %s\n", path); return 2; }
     fprintf(index, "frame\top\tx\ty\tw\th\twidth\theight\tdigest\n");
-    const size_t frame_cap = (size_t)1024 * scale * 512 * scale;
+    const int surface_w = out_w > 1024 * scale ? out_w : 1024 * scale;
+    const int surface_h = out_h > 512 * scale ? out_h : 512 * scale;
+    const size_t frame_cap = (size_t)surface_w * (size_t)surface_h;
     uint32_t *frame = (uint32_t *)malloc(frame_cap * 4);
     static uint16_t pixels[1024 * 512];
     uint64_t ops = 0, frames = 0, skipped = 0, all = 0xcbf29ce484222325ull;
@@ -265,23 +280,24 @@ int main(int argc, char **argv) {
             break;
         case GRR_RENDER_DISPLAY_HIRES: {
             for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
-            const int w = a[3] * scale, hh = a[4] * scale;
+            int w = a[3] * scale, hh = a[4] * scale;
             if (w <= 0 || hh <= 0 || (size_t)w * hh > frame_cap) break;
             memset(frame, 0, (size_t)w * hh * 4);
             if (direct) {
                 /* Alternate the two surfaces, as the window does. */
                 const int slot = (int)(frames & 1);
                 CVPixelBufferRef pb = (CVPixelBufferRef)
-                    metal_renderer_present_pixel_buffer(slot, 1024 * scale, 512 * scale + 1);
+                    metal_renderer_present_pixel_buffer(slot, surface_w, surface_h + 1);
                 int got_w = 0, got_h = 0;
-                if (!pb || !metal_renderer_present_direct(slot, a[1], a[2], a[3], a[4], 0, 0, 0,
-                                                          &got_w, &got_h) ||
-                    got_w != w || got_h != hh) {
+                if (!pb || !metal_renderer_present_direct(slot, a[1], a[2], a[3], a[4], out_w, out_h,
+                                                          aa, 1, &got_w, &got_h) ||
+                    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
                     fprintf(stderr, "FAIL direct present unavailable\n");
                     ok = 0;
                     break;
                 }
-                CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                w = got_w;
+                hh = got_h;
                 const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
                 const size_t pitch = CVPixelBufferGetBytesPerRow(pb);
                 for (int y = 0; y < hh; ++y)
