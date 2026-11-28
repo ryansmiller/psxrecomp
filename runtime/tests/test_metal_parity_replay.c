@@ -45,6 +45,8 @@ static const GpuRenderBackend k_software = {
     .set_semi_transparency = sw_set_semi_transparency, .set_mask_bits = sw_set_mask_bits,
     .set_texture_window = sw_set_texture_window,
     .set_color_modulation = sw_set_color_modulation,
+    .set_precise_triangle = sw_set_precise_triangle,
+    .set_perspective_triangle = sw_set_perspective_triangle,
     .fill_rect = sw_fill_rect, .copy_rect = sw_copy_rect,
     .draw_flat_triangle = sw_draw_flat_triangle,
     .draw_gouraud_triangle = sw_draw_gouraud_triangle,
@@ -223,15 +225,17 @@ int main(int argc, char **argv) {
         case GRR_SET_COLOR_MOD:
             for (int i = 0; i < 4; ++i) a[i] = grr_i32(&r);
             k->set_color_modulation(a[0], a[1], a[2], a[3]); break;
-        case GRR_SET_PRECISE:   /* PGXP: the Metal backend has no sub-pixel path yet */
+        case GRR_SET_PRECISE:
             for (int i = 0; i < 7; ++i) a[i] = grr_i32(&r);
-            if (a[0]) ++skipped;
+            k->set_precise_triangle(a[0], a[1], a[2], a[3], a[4], a[5], a[6]);
             break;
-        case GRR_SET_PERSPECTIVE:
+        case GRR_SET_PERSPECTIVE: {
             a[0] = grr_i32(&r);
-            for (int i = 0; i < 3; ++i) (void)grr_f32(&r);
-            if (a[0]) ++skipped;
+            float q[3];
+            for (int i = 0; i < 3; ++i) q[i] = grr_f32(&r);
+            k->set_perspective_triangle(a[0], q[0], q[1], q[2]);
             break;
+        }
         case GRR_FILL:
             for (int i = 0; i < 5; ++i) a[i] = grr_i32(&r);
             k->fill_rect(a[0], a[1], a[2], a[3], (uint16_t)a[4]); break;

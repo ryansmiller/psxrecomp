@@ -273,6 +273,7 @@ static NSString *const k_source =
     "struct VOut {\n"
     "    float4 position [[position]];\n"
     "    float2 uv [[center_no_perspective]];\n"
+    "    float2 uv_perspective [[center_perspective]];\n"
     "    float4 col [[center_no_perspective]];\n"
     "    float2 npos [[center_no_perspective]];\n"
     "    uint flags [[flat]]; uint page [[flat]]; uint clut [[flat]]; uint twin [[flat]];\n"
@@ -281,8 +282,9 @@ static NSString *const k_source =
     "vertex VOut draw_vs(uint vid [[vertex_id]], constant Vtx *v [[buffer(0)]],\n"
     "                    constant U &u [[buffer(1)]]) {\n"
     "    Vtx x = v[vid]; VOut o;\n"
-    "    o.position = float4((x.pos.x + u.shift) / 512.0 - 1.0, 1.0 - (x.pos.y + u.shift) / 256.0, 0.0, 1.0);\n"
-    "    o.uv = x.uv; o.col = x.col; o.npos = x.pos;\n"
+    "    float w = (x.flags & 4096u) ? 1.0 / x.col.a : 1.0;\n"
+    "    o.position = float4((x.pos.x + u.shift) / 512.0 - 1.0, 1.0 - (x.pos.y + u.shift) / 256.0, 0.0, 1.0) * w;\n"
+    "    o.uv = x.uv; o.uv_perspective = x.uv; o.col = x.col; o.npos = x.pos;\n"
     "    o.flags = x.flags; o.page = x.page; o.clut = x.clut; o.twin = x.twin; o.lim = x.lim;\n"
     "    return o;\n"
     "}\n"
@@ -315,6 +317,16 @@ static NSString *const k_source =
     "static int stable_texel(const device ushort *raw, VOut in, int2 p) {\n"
     "    if ((in.twin & 1023u) == 0u) p = clamp(p, in.lim.xy, in.lim.zw);\n"
     "    return fetch_texel(raw, in, p.x, p.y);\n"
+    "}\n"
+    "static float4 stable_bilinear(const device ushort *raw, VOut in, float2 uv, uint stp) {\n"
+    "    float2 p = uv - 0.5, f = fract(p); int2 b = int2(floor(p));\n"
+    "    float4 sum = float4(0.0);\n"
+    "    for (int y = 0; y < 2; ++y) for (int x = 0; x < 2; ++x) {\n"
+    "        int t = stable_texel(raw, in, b + int2(x, y));\n"
+    "        float weight = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);\n"
+    "        if (t != 0 && (uint(t >> 15) & 1u) == stp) sum += float4(col5(t), 1.0) * weight;\n"
+    "    }\n"
+    "    return sum;\n"
     "}\n"
     "static int neighbour_texel(const device ushort *raw, VOut in, int2 b, int2 p) {\n"
     "    if ((in.twin & 1023u) == 0u) { int2 pg = b & int2(~255); p = clamp(p, pg + in.lim.xy, pg + in.lim.zw); }\n"
@@ -352,20 +364,36 @@ static NSString *const k_source =
     "    return mix(col5(E), col5(px), a);\n"
     "}\n"
     /* Flags: 1 textured, 2 raw texture, 4..8 depth, 16 dithered, 32..128
-     * semi mode + 1 (0 = opaque), 256 set mask, 512 check mask. */
+     * semi mode + 1 (0 = opaque), 256 set mask, 512 check mask, 4096 perspective UVs. */
     "fragment float4 draw_fs(VOut in [[stage_in]], float4 dst [[color(0)]],\n"
     "                        const device ushort *raw [[buffer(0)]], constant U &u [[buffer(1)]]) {\n"
     "    uint f = in.flags;\n"
-    "    float2 uv = in.uv, ddx = dfdx(uv), ddy = dfdy(uv);\n"
+    "    float2 uv = (f & 4096u) ? in.uv_perspective : in.uv;\n"
+    "    float2 ddx = dfdx(uv), ddy = -dfdy(uv);\n"
     "    if ((f & 512u) && dst.a >= 0.5) discard_fragment();\n"
     "    float3 rgb = in.col.rgb; uint stp = 0u;\n"
     "    if (f & 1u) {\n"
-    "        uint fm = (f >> 10) & 3u;   /* 0 nearest, 1 bilinear, 3 xBR */\n"
+    "        uint fm = (f >> 10) & 3u;   /* 0 nearest, 1 bilinear, 2 stable, 3 xBR */\n"
     "        if (fm == 3u) {\n"
     "            int t = stable_texel(raw, in, int2(floor(uv)));\n"
     "            if (t == 0) discard_fragment();\n"
     "            stp = uint(t >> 15) & 1u;\n"
     "            rgb = xbr_sample(raw, in, uv, t, abs(ddx) + abs(ddy));\n"
+    "        } else if (fm == 2u) {\n"
+    "            uv += u.shift;\n"
+    "            int t = stable_texel(raw, in, int2(floor(uv)));\n"
+    "            if (t == 0) discard_fragment();\n"
+    "            stp = uint(t >> 15) & 1u;\n"
+    "            float lx = length(ddx), ly = length(ddy);\n"
+    "            ddx *= min(1.0, 8.0 / max(lx, 0.001)); ddy *= min(1.0, 8.0 / max(ly, 0.001));\n"
+    "            int nx = clamp(int(ceil(lx)), 1, 4), ny = clamp(int(ceil(ly)), 1, 4);\n"
+    "            float4 sum = float4(0.0);\n"
+    "            for (int y = 0; y < ny; ++y) for (int x = 0; x < nx; ++x) {\n"
+    "                float2 offset = ddx * ((float(x) + 0.5) / float(nx) - 0.5)\n"
+    "                              + ddy * ((float(y) + 0.5) / float(ny) - 0.5);\n"
+    "                sum += stable_bilinear(raw, in, uv + offset, stp);\n"
+    "            }\n"
+    "            rgb = sum.a > 0.00001 ? sum.rgb / sum.a : col5(t);\n"
     "        } else if (fm == 1u) {\n"
     "            float2 q = uv + float2(u.shift);\n"
     "            int iu = int(floor(q.x)), iv = int(floor(q.y));\n"
@@ -432,6 +460,8 @@ static int s_stale_y0 = VRAM_H, s_stale_y1 = -1;   /* stale native rows */
 static int s_drawn, s_drawn_x0, s_drawn_y0, s_drawn_x1, s_drawn_y1;
 static int s_semi_en, s_semi_mode, s_mod_r = 128, s_mod_g = 128, s_mod_b = 128, s_mod_raw;
 static uint32_t s_twin;
+static int s_precise_valid, s_perspective_valid;
+static float s_precise[3][2], s_perspective_q[3];
 static int s_tex_filter;   /* [video] texture_filtering: 0 nearest, 1 bilinear, 2 stable, 3 xBR */
 static int s_dither_bit, s_dither_mode = 1;   /* as gpu_gl_renderer.c: native-grid dithering */
 
@@ -682,6 +712,7 @@ static void mb_init(uint16_t *vram) {
     s_twin = 0;
     s_dither_bit = 0;
     s_tex_filter = 0;
+    s_precise_valid = s_perspective_valid = 0;
     s_drawn = 0;
     sw_get_draw_area(&s_clip[0], &s_clip[1], &s_clip[2], &s_clip[3]);
     s_ready = 0;
@@ -713,6 +744,28 @@ static void mb_set_texture_window(uint32_t raw) {
     s_twin = raw & 0xFFFFFu;
     sw_set_texture_window(raw);
 }
+static void mb_set_precise_triangle(int enabled, int32_t x0, int32_t y0,
+                                    int32_t x1, int32_t y1, int32_t x2, int32_t y2) {
+    s_precise_valid = enabled != 0;
+    if (!s_precise_valid) return;
+    const int32_t x[] = {x0, x1, x2}, y[] = {y0, y1, y2};
+    for (int i = 0; i < 3; i++) {
+        s_precise[i][0] = (float)x[i] / 65536.0f;
+        s_precise[i][1] = (float)y[i] / 65536.0f;
+    }
+}
+
+static void mb_set_perspective_triangle(int enabled, float q0, float q1, float q2) {
+    s_perspective_valid = enabled && q0 > 0.0f && q1 > 0.0f && q2 > 0.0f;
+    s_perspective_q[0] = q0;
+    s_perspective_q[1] = q1;
+    s_perspective_q[2] = q2;
+}
+
+static void consume_triangle(void) {
+    s_precise_valid = s_perspective_valid = 0;
+}
+
 static void mb_set_dither(int enabled) { s_dither_bit = enabled ? 1 : 0; }
 static void mb_set_color_modulation(int r, int g, int b, int raw) {
     s_mod_r = r;
@@ -808,7 +861,8 @@ typedef struct {
 } MetalU;
 
 enum {
-    VF_TEXTURED = 1u, VF_RAW = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u
+    VF_TEXTURED = 1u, VF_RAW = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
+    VF_PERSPECTIVE = 4096u
 };
 
 static int semi_code(void) { return s_semi_en ? s_semi_mode : -1; }
@@ -900,6 +954,23 @@ static void bounds(const int *xs, const int *ys, int n, int *b) {
     }
 }
 
+/* Fractional positions can cross the integer bounding box used by the
+ * dirty-VRAM pack pass and subsequent texture/CLUT overlap checks. */
+static void triangle_positions(MetalVtx *v, const int *xs, const int *ys,
+                               int precise, int *b) {
+    bounds(xs, ys, 3, b);
+    for (int i = 0; i < 3; ++i) {
+        const float x = precise ? s_precise[i][0] : (float)xs[i];
+        const float y = precise ? s_precise[i][1] : (float)ys[i];
+        v[i].pos[0] = x;
+        v[i].pos[1] = y;
+        if (x < b[0]) b[0] = (int)floorf(x);
+        if (x > b[2]) b[2] = (int)ceilf(x);
+        if (y < b[1]) b[1] = (int)floorf(y);
+        if (y > b[3]) b[3] = (int)ceilf(y);
+    }
+}
+
 static void color5(uint16_t c, float *out) {
     out[0] = (float)((c & 0x1F) << 3) / 255.0f;
     out[1] = (float)(((c >> 5) & 0x1F) << 3) / 255.0f;
@@ -908,22 +979,22 @@ static void color5(uint16_t c, float *out) {
 }
 
 /* Flat or Gouraud geometry: triangles (n = 3) or a line (n = 2). */
-static void geometry(const int *xs, const int *ys, const uint16_t *cs, int n, int dither) {
+static void geometry(const int *xs, const int *ys, const uint16_t *cs,
+                     int n, int dither, int precise) {
     MetalVtx v[6];
     memset(v, 0, sizeof v);
     const uint32_t f = prim_flags(semi_code(), dither);
     int b[4];
-    bounds(xs, ys, n, b);
     if (n == 3) {
+        triangle_positions(v, xs, ys, precise, b);
         for (int i = 0; i < 3; ++i) {
-            v[i].pos[0] = (float)xs[i];
-            v[i].pos[1] = (float)ys[i];
             color5(cs[i], v[i].col);
             v[i].flags = f;
         }
         draw(v, 3, 0, b[0], b[1], b[2], b[3]);
         return;
     }
+    bounds(xs, ys, n, b);
     if (s_scale == 1) {   /* native: a line, as OpenGL's GL_LINES */
         for (int i = 0; i < 2; ++i) {
             v[i].pos[0] = (float)xs[i];
@@ -971,41 +1042,44 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
                      const float *col, uint16_t tp, uint16_t cx, uint16_t cy, int raw,
                      int semi, int dither, const int *lim) {
     int us[3] = {us_in[0], us_in[1], us_in[2]}, vs[3] = {vs_in[0], vs_in[1], vs_in[2]};
+    const int triangle = lim == NULL;
+    const int precise = triangle && s_precise_valid;
+    const int perspective = triangle && s_perspective_valid;
     int lim_buf[4];
-    if (!lim) {
-        psx_uv_tri_center_sample(xs, ys, us, vs, 0, lim_buf);
+    if (triangle) {
+        psx_uv_tri_center_sample(xs, ys, us, vs, perspective, lim_buf);
         lim = lim_buf;
     }
     const int base_x = (tp & 0xF) * 64, base_y = ((tp >> 4) & 1) * 256;
     int depth = (tp >> 7) & 3;
     if (depth > 2) depth = 2;
     pack_if_sampling(base_x, base_y, depth, cx, cy);
-    /* Stable world filters PGXP-tracked world geometry only; this backend has
-     * no PGXP input yet, so like OpenGL without it every texel stays nearest. */
-    const uint32_t filter = s_tex_filter == 2 ? 0u : (uint32_t)s_tex_filter;
+    /* Stable World keeps sprite, HUD and untracked packet texels exact. */
+    const uint32_t filter = s_tex_filter == 2 && !precise && !perspective
+        ? 0u : (uint32_t)s_tex_filter;
     uint32_t f = prim_flags(semi, dither && !raw) | VF_TEXTURED | ((uint32_t)depth << 2) |
                  (filter << 10);
     if (raw) f |= VF_RAW;
+    if (perspective) f |= VF_PERSPECTIVE;
     MetalVtx v[3];
-    memset(v, 0, sizeof v);
+    int b[4];
+    triangle_positions(v, xs, ys, precise, b);
     for (int i = 0; i < 3; ++i) {
-        v[i].pos[0] = (float)xs[i];
-        v[i].pos[1] = (float)ys[i];
         v[i].uv[0] = (float)us[i];
         v[i].uv[1] = (float)vs[i];
         v[i].col[0] = col[i * 3];
         v[i].col[1] = col[i * 3 + 1];
         v[i].col[2] = col[i * 3 + 2];
-        v[i].col[3] = 1.0f;
+        /* Alpha is unused for modulation. Carry the normalized 1/Z weight. */
+        v[i].col[3] = perspective ? s_perspective_q[i] : 1.0f;
         v[i].flags = f;
         v[i].page = (uint32_t)base_x | ((uint32_t)base_y << 16);
         v[i].clut = (uint32_t)cx | ((uint32_t)cy << 16);
         v[i].twin = s_twin;
         for (int k = 0; k < 4; ++k) v[i].lim[k] = lim[k];
     }
-    int b[4];
-    bounds(xs, ys, 3, b);
     draw(v, 3, 0, b[0], b[1], b[2], b[3]);
+    if (triangle) consume_triangle();
 }
 
 static void modulation(float *col) {
@@ -1036,13 +1110,15 @@ static void textured_rect(int x, int y, int w, int h, int u0, int v0, int u1, in
 static void mb_draw_flat_triangle(int x0, int y0, int x1, int y1, int x2, int y2, uint16_t c) {
     const int xs[3] = {x0, x1, x2}, ys[3] = {y0, y1, y2};
     const uint16_t cs[3] = {c, c, c};
-    geometry(xs, ys, cs, 3, 0);
+    geometry(xs, ys, cs, 3, 0, s_precise_valid);
+    consume_triangle();
 }
 static void mb_draw_gouraud_triangle(int x0, int y0, uint16_t c0, int x1, int y1, uint16_t c1,
                                      int x2, int y2, uint16_t c2) {
     const int xs[3] = {x0, x1, x2}, ys[3] = {y0, y1, y2};
     const uint16_t cs[3] = {c0, c1, c2};
-    geometry(xs, ys, cs, 3, 1);
+    geometry(xs, ys, cs, 3, 1, s_precise_valid);
+    consume_triangle();
 }
 static void mb_draw_textured_triangle(int x0, int y0, int u0, int v0, int x1, int y1, int u1,
                                       int v1, int x2, int y2, int u2, int v2, uint16_t cx,
@@ -1072,9 +1148,9 @@ static void mb_draw_flat_rect(int x, int y, int w, int h, uint16_t c) {
     if (w <= 0 || h <= 0) return;
     const uint16_t cs[3] = {c, c, c};
     const int xs1[3] = {x, x + w, x}, ys1[3] = {y, y, y + h};
-    geometry(xs1, ys1, cs, 3, 0);
+    geometry(xs1, ys1, cs, 3, 0, 0);
     const int xs2[3] = {x + w, x, x + w}, ys2[3] = {y, y + h, y + h};
-    geometry(xs2, ys2, cs, 3, 0);
+    geometry(xs2, ys2, cs, 3, 0, 0);
 }
 static void mb_draw_textured_rect(int x, int y, int w, int h, int u, int v, uint16_t cx,
                                   uint16_t cy, uint16_t tp) {
@@ -1087,12 +1163,12 @@ static void mb_draw_textured_rect_scaled(int x, int y, int w, int h, int u0, int
 static void mb_draw_line(int x0, int y0, int x1, int y1, uint16_t c) {
     const int xs[2] = {x0, x1}, ys[2] = {y0, y1};
     const uint16_t cs[2] = {c, c};
-    geometry(xs, ys, cs, 2, 0);
+    geometry(xs, ys, cs, 2, 0, 0);
 }
 static void mb_draw_shaded_line(int x0, int y0, uint16_t c0, int x1, int y1, uint16_t c1) {
     const int xs[2] = {x0, x1}, ys[2] = {y0, y1};
     const uint16_t cs[2] = {c0, c1};
-    geometry(xs, ys, cs, 2, 1);
+    geometry(xs, ys, cs, 2, 1, 0);
 }
 
 static int mb_render_display(uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
@@ -1297,6 +1373,8 @@ static const GpuRenderBackend k_metal = {
     .set_texture_window = mb_set_texture_window,
     .set_color_modulation = mb_set_color_modulation,
     .set_dither = mb_set_dither,
+    .set_precise_triangle = mb_set_precise_triangle,
+    .set_perspective_triangle = mb_set_perspective_triangle,
     .fill_rect = mb_fill_rect,
     .copy_rect = mb_copy_rect,
     .draw_flat_triangle = mb_draw_flat_triangle,

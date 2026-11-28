@@ -187,6 +187,69 @@ static void test_present(const GpuRenderBackend *metal) {
     assert(memcmp(unchanged, source, sizeof source) == 0);
 }
 
+enum { PGXP_VIEW = 32, PGXP_SCALE = 4, PGXP_SIZE = PGXP_VIEW * PGXP_SCALE };
+static uint32_t pgxp_frame[PGXP_SIZE * PGXP_SIZE];
+
+static uint64_t draw_pgxp_scene(const GpuRenderBackend *metal) {
+    metal->draw_textured_triangle(2, 2, 0, 0, 28, 2, 7, 0, 2, 28, 0, 7,
+                                  0, 0, 8 | (2 << 7));
+    metal->draw_textured_rect(20, 20, 8, 8, 0, 0, 0, 0, 8 | (2 << 7));
+    assert(metal->render_display_hires(pgxp_frame, PGXP_SIZE * 4,
+                                      0, 0, PGXP_VIEW, PGXP_VIEW)
+           == PGXP_SIZE * PGXP_SIZE);
+    return fnv(pgxp_frame, sizeof pgxp_frame);
+}
+
+static void test_pgxp(const GpuRenderBackend *metal) {
+    metal->set_scale(PGXP_SCALE);
+    memset(vram, 0, sizeof vram);
+    metal->init(vram);
+    metal->set_draw_area(0, 0, W - 1, H - 1);
+
+    /* A textured triangle and an ordinary sprite share a small atlas. */
+    uint16_t atlas[8 * 8];
+    for (int i = 0; i < 8 * 8; ++i)
+        atlas[i] = (uint16_t)(1 + i % 8 * 4 + (i / 8 * 4 << 5));
+    metal->vram_transfer_in(512, 0, 8, 8, atlas);
+    metal->set_color_modulation(128, 128, 128, 1);
+    metal->set_texture_filter(0);
+    const uint64_t nearest = draw_pgxp_scene(metal);
+    metal->set_texture_filter(2);
+    assert(draw_pgxp_scene(metal) == nearest);
+
+    /* Perspective alone qualifies the polygon for Stable World. The sprite
+     * still point samples and the next polygon must return to affine. */
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    metal->set_texture_filter(0);
+    metal->set_perspective_triangle(1, 1.0f, 0.3f, 0.5f);
+    const uint64_t perspective = draw_pgxp_scene(metal);
+    assert(perspective != nearest);
+    const size_t sprite_pixel = (24 * PGXP_SCALE + 1) * PGXP_SIZE + (24 * PGXP_SCALE + 3);
+    const uint32_t sprite = pgxp_frame[sprite_pixel];
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    metal->set_texture_filter(2);
+    metal->set_perspective_triangle(1, 1.0f, 0.3f, 0.5f);
+    assert(draw_pgxp_scene(metal) != perspective);
+    assert(pgxp_frame[sprite_pixel] == sprite);
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    assert(draw_pgxp_scene(metal) == nearest);
+
+    /* A 0.75-pixel shift reaches the scaled rasterizer and is consumed
+     * by an untextured triangle. It must not affect a later primitive. */
+    const int32_t shift = 3 * 65536 / 4;
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    metal->set_precise_triangle(1, 2 * 65536 + shift, 2 * 65536,
+                                   28 * 65536 + shift, 2 * 65536,
+                                   2 * 65536 + shift, 28 * 65536);
+    metal->draw_flat_triangle(2, 2, 28, 2, 2, 28, 0x7fff);
+    assert(metal->render_display_hires(pgxp_frame, PGXP_SIZE * 4, 0, 0, PGXP_VIEW, PGXP_VIEW)
+           == PGXP_SIZE * PGXP_SIZE);
+    assert(pgxp_frame[12 * PGXP_SIZE + 9] == 0xff000000u);
+    assert(pgxp_frame[12 * PGXP_SIZE + 13] == 0xffffffffu);
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    assert(draw_pgxp_scene(metal) == nearest);
+}
+
 int main(void) {
     const GpuRenderBackend *metal = metal_backend_get();
     tracing = getenv("PSX_METAL_VRAM_TEST_TRACE") != NULL;
@@ -195,6 +258,8 @@ int main(void) {
         return 77;
     }
     test_present(metal);
+    test_pgxp(metal);
+    metal->set_scale(1);
     /* The software reference stops at SW_MAX_INTERNAL_SCALE (4). */
     static const int scales[] = {1, 2, 4};
     for (size_t si = 0; si < sizeof scales / sizeof scales[0]; ++si) {
