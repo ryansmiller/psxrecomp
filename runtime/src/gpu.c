@@ -21,6 +21,9 @@
 #include "gpu_sw_renderer.h"
 #include "gpu_vram_dirty.h"
 #include "gpu_render.h"
+#ifdef PSX_METAL_RENDERER
+#include "gpu_metal_renderer.h"
+#endif
 #include "ws_view_anchor.h"
 #include "text_xlate.h"
 #include "crash_trace.h"
@@ -5171,7 +5174,11 @@ static void prepare_precise_triangle(int i0, int i1, int i2,
     gr_set_perspective_triangle(0, 0.0f, 0.0f, 0.0f);
     /* PGXP depth (G1.14) only reaches the renderer while a PGXP renderer
      * feature is on: with them off no depth command is sent per triangle. */
-    const int want_depth = gl_renderer_pgxp_render_wanted();
+    const int want_depth =
+#ifdef PSX_METAL_RENDERER
+        gr_backend() == GR_BACKEND_METAL ? metal_renderer_pgxp_render_wanted() :
+#endif
+        gl_renderer_pgxp_render_wanted();
     if (want_depth) gr_set_depth_triangle(0, 0.0f, 0.0f, 0.0f);
     const int geometry = gte_geometry_correction_enabled();
     if (!geometry && !s_native_wide_projection_correction) {

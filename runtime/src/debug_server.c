@@ -71,6 +71,9 @@
 #include "card_data_writes.h"
 #include "crash_trace.h"
 #include "gpu_gl_renderer.h"
+#ifdef PSX_METAL_RENDERER
+#include "gpu_metal_renderer.h"
+#endif
 #include "gpu_fmv_hd.h"
 #include "render_pass.h"
 #include "frame_trace.h"
@@ -6078,9 +6081,19 @@ static void handle_pgxp(int id, const char *json)
     /* Renderer side (G1.14): depth-buffer state and cumulative counts of
      * depth-tested triangles, depth clears and seam-expanded triangles. */
     uint64_t depth_tris = 0, depth_clears = 0, seam_tris = 0;
-    gl_renderer_pgxp_render_stats(&depth_tris, &depth_clears, &seam_tris);
     uint64_t dr[5];
-    gl_renderer_pgxp_depth_clear_reasons(dr);
+    int depth_buffer;
+#ifdef PSX_METAL_RENDERER
+    if (gr_backend() == GR_BACKEND_METAL) {
+        depth_buffer = metal_renderer_pgxp_stats(&depth_tris, &seam_tris, dr);
+        for (int i = 0; i < 5; i++) depth_clears += dr[i];
+    } else
+#endif
+    {
+        depth_buffer = gl_renderer_get_pgxp_depth();
+        gl_renderer_pgxp_render_stats(&depth_tris, &depth_clears, &seam_tris);
+        gl_renderer_pgxp_depth_clear_reasons(dr);
+    }
     send_fmt("{\"id\":%d,\"ok\":true,\"enabled\":%d,\"cpu_mode\":%d,"
              "\"tolerance\":%.3f,\"position_fallback\":%d,"
              "\"preserve_projection\":%d,\"culling\":%d,"
@@ -6092,7 +6105,7 @@ static void handle_pgxp(int id, const char *json)
              pgxp_position_fallback(), pgxp_preserve_projection(),
              pgxp_culling(),
              (unsigned)pgxp_test_suppress_depth(), pgxp_test_active(),
-             gl_renderer_get_pgxp_depth(), (unsigned long long)depth_tris,
+             depth_buffer, (unsigned long long)depth_tris,
              (unsigned long long)depth_clears, (unsigned long long)seam_tris,
              (unsigned long long)dr[0], (unsigned long long)dr[1],
              (unsigned long long)dr[2], (unsigned long long)dr[3],

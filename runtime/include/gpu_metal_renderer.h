@@ -8,9 +8,7 @@
  * transfers at once and brought up to date from the GPU before any guest
  * readback.
  *
- * Built only with PSX_METAL_RENDERER (macOS). Implemented so far: VRAM,
- * fills, VRAM copies, CPU transfers, readbacks and display decoding.
- * Primitive drawing halts with a fatal error until it is implemented. */
+ * Built only with PSX_METAL_RENDERER (macOS). */
 
 #include "gpu_render.h"
 
@@ -21,6 +19,11 @@ extern "C" {
 /* The backend table, or NULL when Metal or read-write textures are
  * unavailable on this machine. */
 const GpuRenderBackend *metal_backend_get(void);
+/* Optional host-only PGXP depth, colour and seam controls. */
+void metal_renderer_configure_pgxp(int depth, int colour, int seam, float threshold);
+int metal_renderer_pgxp_render_wanted(void);
+void metal_renderer_pgxp_present(void);
+int metal_renderer_pgxp_stats(uint64_t *tested, uint64_t *expanded, uint64_t clears[5]);
 /* Submits queued GPU work and waits for it. */
 void metal_renderer_finish(void);
 /* Direct present: two IOSurface-backed CVPixelBufferRefs (index 0 and 1)

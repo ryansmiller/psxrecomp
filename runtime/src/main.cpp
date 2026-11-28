@@ -9665,6 +9665,15 @@ static void headless_present_image_ring_capture(void) {
 #endif
 // Shared by early and post-pacer sampling: do not PumpEvents without draining
 // ordered motion/control events and the existing hotkeys before folding binds.
+static void configure_metal_pgxp(void) {
+#ifdef PSX_METAL_RENDERER
+    if (gr_backend() == GR_BACKEND_METAL)
+        metal_renderer_configure_pgxp(gl_renderer_get_pgxp_depth(),
+                                      gl_renderer_get_pgxp_color_perspective(),
+                                      gl_renderer_get_pgxp_seam(), g_video_pgxp_depth_threshold);
+#endif
+}
+
 #ifndef PSX_NO_DEBUG_TOOLS
 static int debug_toggles_on(void);
 static int debug_toggle_key(int key, char *out, int cap);
@@ -10693,6 +10702,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     RuntimePerfSectionScope canonical_scope(&g_runtime_perf.canonical_ticks);
     PSX_METAL_TIMING_SCOPE(canonical_timing, "present-canonical");
     probe_reached = 1;
+#ifdef PSX_METAL_RENDERER
+    if (gr_backend() == GR_BACKEND_METAL) metal_renderer_pgxp_present();
+#endif
     uint32_t w = 0, h = 0, present_h = 0;
     uint32_t present_w = 0;  /* display width actually presented (w + native-wide EXTRA) */
     int active_scale = 1;   /* hi-res mirror used only for 15-bit display */
@@ -11735,16 +11747,19 @@ static int debug_toggle_key(int key, char *out, int cap) {
     case SDLK_9: {
         const int on = !gl_renderer_get_pgxp_depth();
         gl_renderer_set_pgxp_depth(on);
+        configure_metal_pgxp();
         std::snprintf(msg, sizeof msg, "PGXP depth buffer: %s", on ? "on" : "off");
         break; }
     case SDLK_F10: {
         const int on = !gl_renderer_get_pgxp_color_perspective();
         gl_renderer_set_pgxp_color_perspective(on);
+        configure_metal_pgxp();
         std::snprintf(msg, sizeof msg, "PGXP perspective colour: %s", on ? "on" : "off");
         break; }
     case SDLK_F11: {
         const int m = (gl_renderer_get_pgxp_seam() + 1) % 3;
         gl_renderer_set_pgxp_seam(m);
+        configure_metal_pgxp();
         std::snprintf(msg, sizeof msg, "PGXP seam expansion: %s",
                       m == 0 ? "off" : m == 1 ? "fine (1 output px)" : "wide (0.5 native px)");
         break; }
@@ -22366,6 +22381,7 @@ session_reboot:
     gl_renderer_set_pgxp_seam(g_video_pgxp_seam);
     if (const char* e = std::getenv("PSX_PGXP_DEPTH_THRESHOLD")) g_video_pgxp_depth_threshold = (float)std::atof(e);
     gl_renderer_set_pgxp_depth_threshold(g_video_pgxp_depth_threshold);
+    configure_metal_pgxp();
     /* [video] texture_window_batching A/B (same image, fewer GL draws). */
     if (const char* e = std::getenv("PSX_GL_TEXWIN_BATCH"))
         gl_renderer_set_texture_window_batching((*e && *e != '0') ? 1 : 0);

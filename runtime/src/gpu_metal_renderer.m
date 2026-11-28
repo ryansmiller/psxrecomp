@@ -268,13 +268,14 @@ static NSString *const k_source =
     /* Primitives, as gpu_gl_renderer.c's GEO and TEX programs. Blending and
      * the mask check read the destination in the shader (Apple GPUs keep
      * per-pixel submission order), so every mode is one pass. */
-    "struct Vtx { float2 pos, uv; float4 col; uint flags, page, clut, twin; int4 lim; };\n"
-    "struct U { float shift; uint scale, dither, pad; };\n"
+    "struct Vtx { float2 pos, uv; float4 col; uint flags, page, clut, twin; int4 lim; float sz; };\n"
+    "struct U { float shift; uint scale, dither, depth_only; float zbias; };\n"
     "struct VOut {\n"
     "    float4 position [[position]];\n"
     "    float2 uv [[center_no_perspective]];\n"
     "    float2 uv_perspective [[center_perspective]];\n"
-    "    float4 col [[center_no_perspective]];\n"
+    "    float3 col [[center_no_perspective]];\n"
+    "    float3 col_perspective [[center_perspective]];\n"
     "    float2 npos [[center_no_perspective]];\n"
     "    uint flags [[flat]]; uint page [[flat]]; uint clut [[flat]]; uint twin [[flat]];\n"
     "    int4 lim [[flat]];\n"
@@ -282,9 +283,11 @@ static NSString *const k_source =
     "vertex VOut draw_vs(uint vid [[vertex_id]], constant Vtx *v [[buffer(0)]],\n"
     "                    constant U &u [[buffer(1)]]) {\n"
     "    Vtx x = v[vid]; VOut o;\n"
-    "    float w = (x.flags & 4096u) ? 1.0 / x.col.a : 1.0;\n"
-    "    o.position = float4((x.pos.x + u.shift) / 512.0 - 1.0, 1.0 - (x.pos.y + u.shift) / 256.0, 0.0, 1.0) * w;\n"
-    "    o.uv = x.uv; o.uv_perspective = x.uv; o.col = x.col; o.npos = x.pos;\n"
+    "    float w = (x.flags & 4096u) ? 1.0 / x.col.a : ((x.flags & 8192u) ? x.sz / 1024.0 : 1.0);\n"
+    "    float sz = max(x.sz * (1.0 - u.zbias) - (u.zbias > 0.0 ? 48.0 : 0.0), 1.0);\n"
+    "    float z = x.sz > 0.0 ? 1.0 - 256.0 / (sz + 256.0) : 0.0;\n"
+    "    o.position = float4((x.pos.x + u.shift) / 512.0 - 1.0, 1.0 - (x.pos.y + u.shift) / 256.0, z, 1.0) * w;\n"
+    "    o.uv = x.uv; o.uv_perspective = x.uv; o.col = x.col.rgb; o.col_perspective = x.col.rgb; o.npos = x.pos;\n"
     "    o.flags = x.flags; o.page = x.page; o.clut = x.clut; o.twin = x.twin; o.lim = x.lim;\n"
     "    return o;\n"
     "}\n"
@@ -370,8 +373,9 @@ static NSString *const k_source =
     "    uint f = in.flags;\n"
     "    float2 uv = (f & 4096u) ? in.uv_perspective : in.uv;\n"
     "    float2 ddx = dfdx(uv), ddy = -dfdy(uv);\n"
-    "    if ((f & 512u) && dst.a >= 0.5) discard_fragment();\n"
-    "    float3 rgb = in.col.rgb; uint stp = 0u;\n"
+    "    if (!u.depth_only && (f & 512u) && dst.a >= 0.5) discard_fragment();\n"
+    "    float3 colour = (f & 8192u) ? in.col_perspective : in.col;\n"
+    "    float3 rgb = colour; uint stp = 0u;\n"
     "    if (f & 1u) {\n"
     "        uint fm = (f >> 10) & 3u;   /* 0 nearest, 1 bilinear, 2 stable, 3 xBR */\n"
     "        if (fm == 3u) {\n"
@@ -420,7 +424,7 @@ static NSString *const k_source =
     "            if (t == 0) discard_fragment();\n"
     "            rgb = col5(t); stp = uint(t >> 15) & 1u;\n"
     "        }\n"
-    "        if (!(f & 2u)) rgb = clamp(rgb * in.col.rgb * (255.0 / 128.0), 0.0, 1.0);\n"
+    "        if (!(f & 2u)) rgb = clamp(rgb * colour * (255.0 / 128.0), 0.0, 1.0);\n"
     "    }\n"
     "    if ((f & 16u) && u.dither != 0u) {\n"
     "        const float m[16] = {-4.0,0.0,-3.0,1.0, 2.0,-2.0,3.0,-1.0, -3.0,1.0,-4.0,0.0, 3.0,-1.0,2.0,-2.0};\n"
@@ -443,9 +447,11 @@ static id<MTLDevice> s_device;
 static id<MTLCommandQueue> s_queue;
 static id<MTLComputePipelineState> s_fill, s_upload, s_gather, s_scatter, s_export, s_pack,
     s_export_present, s_resolve_present, s_fxaa_present;
-static id<MTLRenderPipelineState> s_draw;
+static id<MTLRenderPipelineState> s_draw, s_draw_depth, s_write_depth;
+static id<MTLDepthStencilState> s_no_depth_test, s_test_depth, s_store_depth;
 static id<MTLRenderCommandEncoder> s_render;
-static id<MTLTexture> s_hr, s_scratch;
+static int s_render_has_depth;
+static id<MTLTexture> s_hr, s_scratch, s_depth;
 static id<MTLBuffer> s_raw, s_raw_scratch, s_staging, s_export_buf;
 static id<MTLCommandBuffer> s_command;
 static id<MTLComputeCommandEncoder> s_encoder;
@@ -460,7 +466,51 @@ static int s_stale_y0 = VRAM_H, s_stale_y1 = -1;   /* stale native rows */
 static int s_drawn, s_drawn_x0, s_drawn_y0, s_drawn_x1, s_drawn_y1;
 static int s_semi_en, s_semi_mode, s_mod_r = 128, s_mod_g = 128, s_mod_b = 128, s_mod_raw;
 static uint32_t s_twin;
-static int s_precise_valid, s_perspective_valid;
+static int s_precise_valid, s_perspective_valid, s_depth_valid;
+static float s_sz[3];
+static int s_pgxp_depth, s_pgxp_colour, s_pgxp_seam;
+static float s_depth_threshold = 4096.0f, s_depth_last_avg;
+static float s_depth_near = 1024.0f, s_depth_tolerance = 0.02f;
+enum { DCLR_CONFIG, DCLR_AREA, DCLR_FILL, DCLR_THRESHOLD, DCLR_PRESENT, DCLR_N };
+static int s_depth_needs_clear = 1, s_depth_clear_reason, s_depth_used, s_depth_alloc_failed;
+static uint64_t s_depth_triangles, s_depth_clears[DCLR_N], s_seam_triangles;
+
+int metal_renderer_pgxp_render_wanted(void) {
+    return s_pgxp_depth || s_pgxp_colour || s_pgxp_seam;
+}
+
+void metal_renderer_configure_pgxp(int depth, int colour, int seam, float threshold) {
+    if (s_pgxp_depth != (depth != 0)) {
+        metal_renderer_finish();
+        s_depth_needs_clear = 1;
+        s_depth_clear_reason = DCLR_CONFIG;
+        s_depth_used = 0;
+    }
+    s_pgxp_depth = depth != 0;
+    s_pgxp_colour = colour != 0;
+    s_pgxp_seam = seam < 0 ? 0 : seam > 2 ? 2 : seam;
+    s_depth_threshold = threshold;
+    const char *near = getenv("PSX_PGXP_DEPTH_NEAR");
+    const char *tol = getenv("PSX_PGXP_DEPTH_TOL");
+    s_depth_near = near && *near ? (float)atof(near) : 1024.0f;
+    s_depth_tolerance = tol && *tol ? fminf(fmaxf((float)atof(tol), 0.0f), 0.5f) : 0.02f;
+}
+
+int metal_renderer_pgxp_stats(uint64_t *tested, uint64_t *expanded, uint64_t clears[5]) {
+    *tested = s_depth_triangles;
+    *expanded = s_seam_triangles;
+    memcpy(clears, s_depth_clears, sizeof s_depth_clears);
+    return s_pgxp_depth && !s_depth_alloc_failed;
+}
+
+static void depth_request_clear(int reason) {
+    if (s_depth_used) {
+        s_depth_needs_clear = 1;
+        s_depth_clear_reason = reason;
+    }
+}
+
+void metal_renderer_pgxp_present(void) { depth_request_clear(DCLR_PRESENT); }
 static float s_precise[3][2], s_perspective_q[3];
 static int s_tex_filter;   /* [video] texture_filtering: 0 nearest, 1 bilinear, 2 stable, 3 xBR */
 static int s_dither_bit, s_dither_mode = 1;   /* as gpu_gl_renderer.c: native-grid dithering */
@@ -514,10 +564,22 @@ static int device_ready(void) {
     rd.fragmentFunction = [library newFunctionWithName:@"draw_fs"];
     rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
     s_draw = [s_device newRenderPipelineStateWithDescriptor:rd error:&error];
+    rd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+    s_draw_depth = [s_device newRenderPipelineStateWithDescriptor:rd error:&error];
+    rd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+    s_write_depth = [s_device newRenderPipelineStateWithDescriptor:rd error:&error];
+    MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+    ds.depthCompareFunction = MTLCompareFunctionAlways;
+    s_no_depth_test = [s_device newDepthStencilStateWithDescriptor:ds];
+    ds.depthCompareFunction = MTLCompareFunctionLessEqual;
+    s_test_depth = [s_device newDepthStencilStateWithDescriptor:ds];
+    ds.depthWriteEnabled = YES;
+    s_store_depth = [s_device newDepthStencilStateWithDescriptor:ds];
     s_queue = [s_device newCommandQueue];
     ok = s_fill && s_upload && s_gather && s_scatter && s_export && s_pack && s_export_present &&
          s_resolve_present && s_fxaa_present &&
-         s_draw && s_queue;
+         s_draw && s_draw_depth && s_write_depth && s_no_depth_test && s_test_depth &&
+         s_store_depth && s_queue;
     return ok;
 }
 
@@ -538,6 +600,10 @@ static int allocate(void) {
                                MTLTextureUsageRenderTarget;
     s_hr = image(s_scale, rw);
     s_scratch = image(s_scale, rw);
+    s_depth = nil;
+    s_depth_alloc_failed = s_depth_used = 0;
+    s_depth_needs_clear = 1;
+    s_depth_clear_reason = DCLR_CONFIG;
     const NSUInteger words = (NSUInteger)VRAM_W * VRAM_H * sizeof(uint16_t);
     s_raw = [s_device newBufferWithLength:words options:MTLResourceStorageModeShared];
     s_raw_scratch = [s_device newBufferWithLength:words options:MTLResourceStorageModeShared];
@@ -588,7 +654,38 @@ static id<MTLComputeCommandEncoder> encoder(void) {
     return compute();
 }
 
-static id<MTLRenderCommandEncoder> render(void) {
+static void depth_before_triangle(void) {
+    const float avg = (s_sz[0] + s_sz[1] + s_sz[2]) * (1.0f / 3.0f);
+    if (s_depth_used && s_depth_threshold > 0.0f && avg - s_depth_last_avg >= s_depth_threshold)
+        depth_request_clear(DCLR_THRESHOLD);
+    s_depth_last_avg = avg;
+    if (s_depth_needs_clear && s_render) {
+        [s_render endEncoding];
+        s_render = nil;
+    }
+    s_depth_used = 1;
+}
+
+static int depth_for_triangle(int semi, int projected) {
+    if (!s_pgxp_depth || !projected || semi >= 0 ||
+        fminf(s_sz[0], fminf(s_sz[1], s_sz[2])) < s_depth_near)
+        return 0;
+    if (!s_depth && !s_depth_alloc_failed) {
+        MTLTextureDescriptor *d = [MTLTextureDescriptor
+            texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+            width:s_hr.width height:s_hr.height mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageRenderTarget;
+        s_depth = [s_device newTextureWithDescriptor:d];
+        if (!s_depth) {
+            s_depth_alloc_failed = 1;
+            fprintf(stderr, "psxrecomp: Metal PGXP depth unavailable at %dx\n", s_scale);
+        }
+    }
+    return s_depth != nil;
+}
+
+static id<MTLRenderCommandEncoder> render(int depth_tested) {
     if (!s_render) {
         if (s_encoder) {
             [s_encoder endEncoding];
@@ -598,8 +695,19 @@ static id<MTLRenderCommandEncoder> render(void) {
         pass.colorAttachments[0].texture = s_hr;
         pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        s_render_has_depth = s_pgxp_depth && s_depth && (depth_tested || !s_depth_needs_clear);
+        if (s_render_has_depth) {
+            pass.depthAttachment.texture = s_depth;
+            pass.depthAttachment.loadAction = depth_tested && s_depth_needs_clear
+                ? MTLLoadActionClear : MTLLoadActionLoad;
+            pass.depthAttachment.clearDepth = 1.0;
+            pass.depthAttachment.storeAction = MTLStoreActionStore;
+            if (depth_tested && s_depth_needs_clear) {
+                s_depth_needs_clear = 0;
+                s_depth_clears[s_depth_clear_reason]++;
+            }
+        }
         s_render = [command() renderCommandEncoderWithDescriptor:pass];
-        [s_render setRenderPipelineState:s_draw];
         [s_render setFragmentBuffer:s_raw offset:0 atIndex:0];
     }
     return s_render;
@@ -713,7 +821,7 @@ static void mb_init(uint16_t *vram) {
     s_dither_bit = 0;
     /* GP1 reset resets draw state, but filtering is a host preference. */
     sw_set_texture_filter(s_tex_filter != 0);
-    s_precise_valid = s_perspective_valid = 0;
+    s_precise_valid = s_perspective_valid = s_depth_valid = 0;
     s_drawn = 0;
     sw_get_draw_area(&s_clip[0], &s_clip[1], &s_clip[2], &s_clip[3]);
     s_ready = 0;
@@ -763,8 +871,15 @@ static void mb_set_perspective_triangle(int enabled, float q0, float q1, float q
     s_perspective_q[2] = q2;
 }
 
+static void mb_set_depth_triangle(int enabled, float z0, float z1, float z2) {
+    s_depth_valid = enabled && z0 > 0.0f && z1 > 0.0f && z2 > 0.0f;
+    s_sz[0] = z0;
+    s_sz[1] = z1;
+    s_sz[2] = z2;
+}
+
 static void consume_triangle(void) {
-    s_precise_valid = s_perspective_valid = 0;
+    s_precise_valid = s_perspective_valid = s_depth_valid = 0;
 }
 
 static void mb_set_dither(int enabled) { s_dither_bit = enabled ? 1 : 0; }
@@ -777,6 +892,7 @@ static void mb_set_color_modulation(int r, int g, int b, int raw) {
 }
 
 static void mb_fill_rect(int x, int y, int w, int h, uint16_t color) {
+    depth_request_clear(DCLR_FILL);
     if (!s_ready || w <= 0 || h <= 0) return;
     MetalOp op = {0};
     op.x = x & (VRAM_W - 1);
@@ -848,22 +964,27 @@ static void mb_copy_rect(int src_x, int src_y, int dst_x, int dst_y, int w, int 
  * mask bit happen in the fragment shader against the destination pixel. */
 
 #include "gpu_uv.h"
+#include "pgxp_seam.h"
 
 typedef struct {
     float pos[2], uv[2];
     float col[4];
     uint32_t flags, page, clut, twin;
     int32_t lim[4];
-} MetalVtx;   /* matches the shader's Vtx: 64 bytes */
+    float sz;
+    uint32_t padding[3];
+} MetalVtx;
+_Static_assert(sizeof(MetalVtx) == 80, "Metal vertex array stride");
 
 typedef struct {
     float shift;
-    uint32_t scale, dither, pad;
+    uint32_t scale, dither, depth_only;
+    float zbias;
 } MetalU;
 
 enum {
     VF_TEXTURED = 1u, VF_RAW = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
-    VF_PERSPECTIVE = 4096u
+    VF_PERSPECTIVE = 4096u, VF_PERSPECTIVE_COLOUR = 8192u
 };
 
 static int semi_code(void) { return s_semi_en ? s_semi_mode : -1; }
@@ -902,20 +1023,23 @@ static void pack_if_sampling(int base_x, int base_y, int depth, int cx, int cy) 
 
 /* Draws n vertices (triangles, or one line when line != 0) clipped to the
  * draw area. bx/by: the primitive's native bounding box. */
-static void draw(const MetalVtx *v, int n, int line, int bx0, int by0, int bx1, int by1) {
+static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth) {
     if (!s_ready || n <= 0) return;
     int x0 = s_clip[0], y0 = s_clip[1], x1 = s_clip[2], y1 = s_clip[3];
     if (x1 > VRAM_W - 1) x1 = VRAM_W - 1;
     if (y1 > VRAM_H - 1) y1 = VRAM_H - 1;
     if (x0 < 0) x0 = 0;
     if (y0 < 0) y0 = 0;
-    if (bx0 > x0) x0 = bx0;
-    if (by0 > y0) y0 = by0;
-    if (bx1 < x1) x1 = bx1;
-    if (by1 < y1) y1 = by1;
+    if (b[0] > x0) x0 = b[0];
+    if (b[1] > y0) y0 = b[1];
+    if (b[2] < x1) x1 = b[2];
+    if (b[3] < y1) y1 = b[3];
     if (x0 > x1 || y0 > y1) return;
     const int S = s_scale;
-    id<MTLRenderCommandEncoder> e = render();
+    if (depth) depth_before_triangle();
+    id<MTLRenderCommandEncoder> e = render(depth);
+    [e setRenderPipelineState:s_render_has_depth ? s_draw_depth : s_draw];
+    [e setDepthStencilState:depth ? s_test_depth : s_no_depth_test];
     MTLScissorRect sc = {
         (NSUInteger)(s_clip[0] < 0 ? 0 : s_clip[0]) * S,
         (NSUInteger)(s_clip[1] < 0 ? 0 : s_clip[1]) * S, 0, 0
@@ -926,12 +1050,26 @@ static void draw(const MetalVtx *v, int n, int line, int bx0, int by0, int bx1, 
     sc.width = (NSUInteger)cw * S;
     sc.height = (NSUInteger)ch * S;
     [e setScissorRect:sc];
-    MetalU u = {0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode, 0};
+    MetalU u = {0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode,
+                0, depth ? s_depth_tolerance : 0.0f};
     [e setVertexBytes:v length:(NSUInteger)n * sizeof *v atIndex:0];
     [e setVertexBytes:&u length:sizeof u atIndex:1];
     [e setFragmentBytes:&u length:sizeof u atIndex:1];
     [e drawPrimitives:line ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
           vertexStart:0 vertexCount:(NSUInteger)n];
+    if (depth) {
+        /* Biased colour test, then store the true nearest depth. Texture
+         * cutouts participate in both passes. The PS1 mask gates colour only,
+         * matching OpenGL's depth restore pass. */
+        u.zbias = 0.0f;
+        u.depth_only = 1;
+        [e setRenderPipelineState:s_write_depth];
+        [e setDepthStencilState:s_store_depth];
+        [e setVertexBytes:&u length:sizeof u atIndex:1];
+        [e setFragmentBytes:&u length:sizeof u atIndex:1];
+        [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        s_depth_triangles++;
+    }
     if (!s_drawn) {
         s_drawn = 1;
         s_drawn_x0 = x0; s_drawn_y0 = y0; s_drawn_x1 = x1; s_drawn_y1 = y1;
@@ -972,6 +1110,43 @@ static void triangle_positions(MetalVtx *v, const int *xs, const int *ys,
     }
 }
 
+static void pgxp_triangle(MetalVtx v[3], int b[4], int depth, int textured,
+                          int perspective) {
+    float z[3] = {s_sz[0], s_sz[1], s_sz[2]};
+    if (depth && s_pgxp_seam) {
+        float x[3], y[3], weights[3][3];
+        for (int i = 0; i < 3; i++) { x[i] = v[i].pos[0]; y[i] = v[i].pos[1]; }
+        if (seam_expand(x, y, pgxp_seam_width(s_pgxp_seam, s_scale), weights)) {
+            float q[3] = {v[0].col[3], v[1].col[3], v[2].col[3]};
+            float qc[3] = {1.0f / z[0], 1.0f / z[1], 1.0f / z[2]};
+            float attrs[15];
+            for (int i = 0; i < 3; i++) {
+                memcpy(&attrs[i * 5], v[i].uv, sizeof v[i].uv);
+                memcpy(&attrs[i * 5 + 2], v[i].col, 3 * sizeof(float));
+            }
+            if (textured) seam_attr(weights, attrs, 5, 2, perspective ? q : NULL);
+            seam_attr(weights, attrs + 2, 5, 3, s_pgxp_colour ? (perspective ? q : qc) : NULL);
+            if (perspective) seam_q(weights, q);
+            seam_sz(weights, z);
+            for (int i = 0; i < 3; i++) {
+                memcpy(v[i].uv, &attrs[i * 5], sizeof v[i].uv);
+                memcpy(v[i].col, &attrs[i * 5 + 2], 3 * sizeof(float));
+                v[i].col[3] = q[i];
+                v[i].pos[0] = x[i]; v[i].pos[1] = y[i];
+                if (x[i] < b[0]) b[0] = (int)floorf(x[i]);
+                if (x[i] > b[2]) b[2] = (int)ceilf(x[i]);
+                if (y[i] < b[1]) b[1] = (int)floorf(y[i]);
+                if (y[i] > b[3]) b[3] = (int)ceilf(y[i]);
+            }
+            s_seam_triangles++;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        v[i].sz = z[i];
+        if (s_pgxp_colour) v[i].flags |= VF_PERSPECTIVE_COLOUR;
+    }
+}
+
 static void color5(uint16_t c, float *out) {
     out[0] = (float)((c & 0x1F) << 3) / 255.0f;
     out[1] = (float)(((c >> 5) & 0x1F) << 3) / 255.0f;
@@ -992,7 +1167,10 @@ static void geometry(const int *xs, const int *ys, const uint16_t *cs,
             color5(cs[i], v[i].col);
             v[i].flags = f;
         }
-        draw(v, 3, 0, b[0], b[1], b[2], b[3]);
+        const int projected = precise && s_depth_valid;
+        const int depth = depth_for_triangle(semi_code(), projected);
+        if (projected) pgxp_triangle(v, b, depth, 0, 0);
+        draw(v, 3, 0, b, depth);
         return;
     }
     bounds(xs, ys, n, b);
@@ -1003,7 +1181,7 @@ static void geometry(const int *xs, const int *ys, const uint16_t *cs,
             color5(cs[i], v[i].col);
             v[i].flags = f;
         }
-        draw(v, 2, 1, b[0], b[1], b[2], b[3]);
+        draw(v, 2, 1, b, 0);
         return;
     }
     /* A quad one native pixel thick (gpu_gl_renderer.c line_to_quad). */
@@ -1033,7 +1211,7 @@ static void geometry(const int *xs, const int *ys, const uint16_t *cs,
         color5(cs[i & 1], v[i].col);
         v[i].flags = f;
     }
-    draw(v, 6, 0, b[0], b[1], b[2], b[3]);
+    draw(v, 6, 0, b, 0);
 }
 
 /* A textured triangle (gpu_gl_renderer.c gpu_textured_triangle, nearest
@@ -1062,7 +1240,7 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
                  (filter << 10);
     if (raw) f |= VF_RAW;
     if (perspective) f |= VF_PERSPECTIVE;
-    MetalVtx v[3];
+    MetalVtx v[3] = {0};
     int b[4];
     triangle_positions(v, xs, ys, precise, b);
     for (int i = 0; i < 3; ++i) {
@@ -1079,7 +1257,10 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
         v[i].twin = s_twin;
         for (int k = 0; k < 4; ++k) v[i].lim[k] = lim[k];
     }
-    draw(v, 3, 0, b[0], b[1], b[2], b[3]);
+    const int projected = precise && s_depth_valid;
+    const int depth_tested = depth_for_triangle(semi, projected);
+    if (projected) pgxp_triangle(v, b, depth_tested, 1, perspective);
+    draw(v, 3, 0, b, depth_tested);
     if (triangle) consume_triangle();
 }
 
@@ -1352,8 +1533,11 @@ static void mb_vram_transfer_out(int x, int y, int w, int h, uint16_t *data) {
 }
 
 static void mb_set_draw_area(int x1, int y1, int x2, int y2) {
+    int old[4];
+    memcpy(old, s_clip, sizeof old);
     sw_set_draw_area(x1, y1, x2, y2);
     sw_get_draw_area(&s_clip[0], &s_clip[1], &s_clip[2], &s_clip[3]);
+    if (memcmp(old, s_clip, sizeof old) != 0) depth_request_clear(DCLR_AREA);
 }
 static void mb_get_draw_area(int *x1, int *y1, int *x2, int *y2) {
     *x1 = s_clip[0]; *y1 = s_clip[1]; *x2 = s_clip[2]; *y2 = s_clip[3];
@@ -1375,6 +1559,7 @@ static const GpuRenderBackend k_metal = {
     .set_color_modulation = mb_set_color_modulation,
     .set_dither = mb_set_dither,
     .set_precise_triangle = mb_set_precise_triangle,
+    .set_depth_triangle = mb_set_depth_triangle,
     .set_perspective_triangle = mb_set_perspective_triangle,
     .fill_rect = mb_fill_rect,
     .copy_rect = mb_copy_rect,

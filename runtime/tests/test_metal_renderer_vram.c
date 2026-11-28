@@ -252,6 +252,82 @@ static void test_pgxp(const GpuRenderBackend *metal) {
     assert(draw_pgxp_scene(metal) == nearest);
 }
 
+static void projected(const GpuRenderBackend *metal, float z0, float z1, float z2) {
+    metal->set_precise_triangle(1, 4 << 16, 4 << 16, 28 << 16, 4 << 16, 4 << 16, 28 << 16);
+    metal->set_depth_triangle(1, z0, z1, z2);
+}
+
+static void projected_flat(const GpuRenderBackend *metal, float z, uint16_t color) {
+    projected(metal, z, z, z);
+    metal->draw_flat_triangle(4, 4, 28, 4, 4, 28, color);
+}
+
+static uint32_t pgxp_pixel(const GpuRenderBackend *metal, int x, int y) {
+    assert(metal->render_display_hires(pgxp_frame, PGXP_SIZE * 4, 0, 0, PGXP_VIEW, PGXP_VIEW)
+           == PGXP_SIZE * PGXP_SIZE);
+    return pgxp_frame[y * PGXP_SIZE + x];
+}
+
+static void test_pgxp_depth_colour_seams(const GpuRenderBackend *metal) {
+    const uint16_t red = 0x001f, green = 0x03e0, blue = 0x7c00;
+    metal->set_scale(PGXP_SCALE);
+    memset(vram, 0, sizeof vram);
+    metal->init(vram);
+    metal->set_draw_area(0, 0, W - 1, H - 1);
+    metal_renderer_configure_pgxp(1, 0, 0, 0);
+    /* An eligible but clipped triangle can allocate the depth target while
+     * an ordinary colour pass is still open. Only attach it on a new pass. */
+    metal->draw_flat_triangle(4, 4, 28, 4, 4, 28, 0);
+    metal->set_precise_triangle(1, -28 * 65536, 4 << 16, -4 * 65536, 4 << 16, -28 * 65536, 28 << 16);
+    metal->set_depth_triangle(1, 2000, 2000, 2000);
+    metal->draw_flat_triangle(-28, 4, -4, 4, -28, 28, 0);
+    metal->draw_flat_triangle(4, 4, 28, 4, 4, 28, 0);
+    projected_flat(metal, 2000, red);
+    projected_flat(metal, 4000, green);
+    assert(pgxp_pixel(metal, 32, 32) == 0xffff0000u);
+    projected_flat(metal, 2030, blue);
+    assert(pgxp_pixel(metal, 32, 32) == 0xff0000ffu);
+    projected_flat(metal, 900, green);
+    assert(pgxp_pixel(metal, 32, 32) == 0xff00ff00u);
+    projected_flat(metal, 4000, red);
+    assert(pgxp_pixel(metal, 32, 32) == 0xff00ff00u);
+    metal_renderer_pgxp_present();
+    projected_flat(metal, 4000, blue);
+    assert(pgxp_pixel(metal, 32, 32) == 0xff0000ffu);
+
+    /* A transparent texture writes neither colour nor depth. */
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    metal->set_texture_filter(0);
+    projected(metal, 2000, 2000, 2000);
+    metal->draw_textured_triangle(4, 4, 0, 0, 28, 4, 7, 0, 4, 28, 0, 7,
+                                  0, 0, 8 | (2 << 7));
+    projected_flat(metal, 4000, green);
+    assert(pgxp_pixel(metal, 32, 32) == 0xff00ff00u);
+
+    metal_renderer_configure_pgxp(1, 0, 0, 0);
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    projected_flat(metal, 2000, red);
+    assert(pgxp_pixel(metal, 15, 32) == 0xff000000u);
+    metal_renderer_configure_pgxp(1, 0, 1, 0);
+    metal->fill_rect(0, 0, PGXP_VIEW, PGXP_VIEW, 0);
+    projected_flat(metal, 2000, red);
+    assert(pgxp_pixel(metal, 15, 32) == 0xffff0000u);
+    assert(pgxp_pixel(metal, 13, 32) == 0xff000000u);
+
+    metal_renderer_configure_pgxp(0, 0, 0, 0);
+    projected(metal, 1024, 4096, 4096);
+    metal->draw_gouraud_triangle(4, 4, red, 28, 4, green, 4, 28, blue);
+    const uint32_t affine_pixel = pgxp_pixel(metal, 56, 32);
+    metal_renderer_configure_pgxp(0, 1, 0, 0);
+    projected(metal, 1024, 4096, 4096);
+    metal->draw_gouraud_triangle(4, 4, red, 28, 4, green, 4, 28, blue);
+    const uint32_t corrected_pixel = pgxp_pixel(metal, 56, 32);
+    assert(((corrected_pixel >> 16) & 255u) > ((affine_pixel >> 16) & 255u));
+    metal->draw_gouraud_triangle(4, 4, red, 28, 4, green, 4, 28, blue);
+    assert(pgxp_pixel(metal, 56, 32) == affine_pixel);
+    metal_renderer_configure_pgxp(0, 0, 0, 4096.0f);
+}
+
 int main(void) {
     const GpuRenderBackend *metal = metal_backend_get();
     tracing = getenv("PSX_METAL_VRAM_TEST_TRACE") != NULL;
@@ -261,6 +337,7 @@ int main(void) {
     }
     test_present(metal);
     test_pgxp(metal);
+    test_pgxp_depth_colour_seams(metal);
     metal->set_scale(1);
     /* The software reference stops at SW_MAX_INTERNAL_SCALE (4). */
     static const int scales[] = {1, 2, 4};
