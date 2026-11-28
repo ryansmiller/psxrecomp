@@ -216,6 +216,8 @@ static void test_pgxp(const GpuRenderBackend *metal) {
     const uint64_t nearest = draw_pgxp_scene(metal);
     metal->set_texture_filter(2);
     assert(draw_pgxp_scene(metal) == nearest);
+    metal->init(vram);
+    assert(metal->texture_filter() == 2);
 
     /* Perspective alone qualifies the polygon for Stable World. The sprite
      * still point samples and the next polygon must return to affine. */

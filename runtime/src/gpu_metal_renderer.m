@@ -711,7 +711,8 @@ static void mb_init(uint16_t *vram) {
     s_mod_raw = 0;
     s_twin = 0;
     s_dither_bit = 0;
-    s_tex_filter = 0;
+    /* GP1 reset resets draw state, but filtering is a host preference. */
+    sw_set_texture_filter(s_tex_filter != 0);
     s_precise_valid = s_perspective_valid = 0;
     s_drawn = 0;
     sw_get_draw_area(&s_clip[0], &s_clip[1], &s_clip[2], &s_clip[3]);
