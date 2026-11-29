@@ -1042,6 +1042,12 @@ std::string CodeGenerator::generate_branch_condition(uint32_t instr, uint32_t ad
             if (regimm_op == 0x01 && config_.ws_cull_bgez_sites.count(addr))
                 return fmt::format("psx_ws_cull_bgez({}) /* ws cull (left keep) */",
                                    reg_name(rs));
+            // [widescreen.cull] screen_x_sites on a bgez: the keep paired with
+            // a high-half bltz (`bltz x0,left; ... bgez x1,keep`), taken while
+            // SX >= -margin. Identity at 4:3.
+            if (regimm_op == 0x01 && config_.ws_cull_screen_x_sites.count(addr))
+                return fmt::format("psx_ws_cull_bgez_hi({}) /* ws cull (left keep, X in the high half) */",
+                                   reg_name(rs));
             if (regimm_op == 0x01) {
                 const std::string n = nclip_sign_branch(">=");
                 if (!n.empty()) return n;
@@ -4414,6 +4420,7 @@ void CodeGenerator::emit_runtime_externs(std::ostream& ss) const {
     if (!config_.ws_cull_screen_x_sites.empty()) {
         ss << "extern uint32_t psx_ws_cull_lui_hi(uint32_t imm);          /* ws screen-x edge in the high half (gpu.c) */\n";
         ss << "extern int  psx_ws_cull_bltz_hi(uint32_t v);               /* ws cull left edge, X in the high half (gpu.c) */\n";
+        ss << "extern int  psx_ws_cull_bgez_hi(uint32_t v);               /* ws cull left keep, X in the high half (gpu.c) */\n";
         ss << "extern int  psx_ws_cull_sltu_band(uint32_t sx, uint32_t bound); /* ws screen-x band, W in a register (gpu.c) */\n";
     }
     // Only for a config that lists [[widescreen.cull.sxy]] sites.

@@ -189,14 +189,21 @@ static inline RTarget rt_hires(void) {
  * (top/bottom edge flicker as the buffers flip). Canonical VRAM never showed
  * this because its draw-area clip already confines it. Scale matches SSAA. */
 static int view_enabled, view_shift, view_pad_left, view_pad_right;
+/* gpu.c: a registered full-height viewport's band rows (docs/WIDESCREEN.md). */
+extern int gpu_ws_full_height_rows(int x0, int y0, int x1, int y1, int *row0, int *row1);
 static inline RTarget rt_wide(void) {
     int s = g_scale;
     RTarget t;
     t.buf = g_wide_cur;
     t.w = g_wide_w * s; t.h = VRAM_HEIGHT * s; t.s = s;
-    t.cx1 = view_pad_left * s; t.cy1 = g_clip_y1 * s;
+    int y1 = g_clip_y1, y2 = g_clip_y2, b0, b1;
+    if (gpu_ws_full_height_rows(g_clip_x1, g_clip_y1, g_clip_x2, g_clip_y2, &b0, &b1)) {
+        y1 = b0;
+        y2 = b1 > VRAM_HEIGHT - 1 ? VRAM_HEIGHT - 1 : b1;
+    }
+    t.cx1 = view_pad_left * s; t.cy1 = y1 * s;
     t.cx2 = (g_wide_w - view_pad_right) * s - 1;
-    t.cy2 = g_clip_y2 * s + (s - 1);
+    t.cy2 = y2 * s + (s - 1);
     return t;
 }
 

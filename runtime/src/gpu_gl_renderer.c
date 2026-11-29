@@ -3346,8 +3346,18 @@ static void mark_prim_dirty(const int *xs, const int *ys, int n, int textured) {
  * top/bottom edge flicker (16:9 GL only). */
 /* Wide-surface scissor: full wide width, draw-area rows (see above). Every
  * draw into a wide surface uses it, including the full-screen-overlay pass. */
+/* A registered full-height viewport's mirror rows: its whole display band
+ * (gpu.c gpu_ws_full_height_rows; a pure function of the draw area, so the
+ * render thread asks with its replayed area). Else the draw area's rows. */
+extern int gpu_ws_full_height_rows(int x0, int y0, int x1, int y1, int *row0, int *row1);
+static void wide_area_rows(int x1, int y1, int x2, int y2, int *r1, int *r2) {
+    *r1 = y1; *r2 = y2;
+    int b0, b1;
+    if (gpu_ws_full_height_rows(x1, y1, x2, y2, &b0, &b1)) { *r1 = b0; *r2 = b1; }
+}
 static void wide_band_rows(int *out_sy, int *out_sh) {
-    int y1 = s_area_y1, y2 = s_area_y2;
+    int y1, y2;
+    wide_area_rows(s_area_x1, s_area_y1, s_area_x2, s_area_y2, &y1, &y2);
     if (s_pass_active) {   /* render pass: stay inside the backed-up band */
         if (y1 < s_pass_y) y1 = s_pass_y;
         if (y2 > s_pass_y + s_pass_h - 1) y2 = s_pass_y + s_pass_h - 1;
@@ -4054,7 +4064,9 @@ static void hiw_wide_set(HiCmd *c, int gate) {
     c->wdx = wide_dx();
     wide_bd_scale(gate, &c->wscale, &c->wcenter);
     if (s_hiw) {   /* the window's replay: full width, the draw area's rows */
-        int sy = c->ay0, sh = c->ay1 - c->ay0 + 1;
+        int ry0, ry1;
+        wide_area_rows(c->ax0, c->ay0, c->ax1, c->ay1, &ry0, &ry1);
+        int sy = ry0, sh = ry1 - ry0 + 1;
         if (sy < 0) { sh += sy; sy = 0; }
         if (sy + sh > VRAM_H) sh = VRAM_H - sy;
         if (sh < 0) sh = 0;

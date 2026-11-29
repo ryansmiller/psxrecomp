@@ -126,6 +126,14 @@ static inline int psx_ws_cull_bltz_hi_value(uint32_t v, int32_t m)
     return (int32_t)v < -((m > 0 ? m : 0) * 65536);
 }
 
+/* bgez predicate (1 = branch taken = inside) for a screen X in the high half
+ * of `v`: the keep that pairs with that bltz in a left-edge chain, taken while
+ * SX >= -m. */
+static inline int psx_ws_cull_bgez_hi_value(uint32_t v, int32_t m)
+{
+    return !psx_ws_cull_bltz_hi_value(v, m);
+}
+
 /* One AND of a [[widescreen.cull.sxy]] fold: `acc & sxy`, keeping bit 15 (X
  * sign) only while this vertex's X (low half of `sxy`) is left of -m. */
 static inline uint32_t psx_ws_sxy_and_value(uint32_t acc, uint32_t sxy,

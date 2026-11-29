@@ -138,6 +138,41 @@ static void capture_present(CVPixelBufferRef surface, int x, int y, int w, int h
     CVPixelBufferUnlockBaseAddress(surface, kCVPixelBufferLock_ReadOnly);
 }
 
+static void test_ordered_uploads(const GpuRenderBackend *metal) {
+    const uint16_t first[] = {0x001f, 0x03e0};
+    const uint16_t second = 0x7c00;
+    const uint16_t fill = 0x4210;
+    uint16_t result[4];
+
+    metal->set_scale(4);
+    memset(vram, 0, sizeof vram);
+    metal->init(vram);
+    metal->fill_rect(0, 0, 4, 1, fill);
+    metal->vram_transfer_in(1, 0, 2, 1, first);
+    metal_renderer_submit_uploads();
+    metal->vram_transfer_in(2, 0, 1, 1, &second);
+    metal->vram_transfer_out(0, 0, 4, 1, result);
+    assert(result[0] == fill && result[1] == first[0] &&
+           result[2] == second && result[3] == fill);
+
+    /* A read must also wait when the early submission is the only buffer. */
+    metal->fill_rect(0, 0, 4, 1, fill);
+    metal->vram_transfer_in(1, 0, 2, 1, first);
+    metal_renderer_submit_uploads();
+    assert(metal->vram_read(1, 0) == first[0]);
+
+    /* The CPU scanout path sees both the pending draw and the upload. */
+    metal->fill_rect(0, 0, 4, 1, fill);
+    metal->vram_upload_open(1);
+    vram[1] = second;
+    metal_renderer_sync_cpu_scanout();
+    assert(vram[1] == second);
+    metal->vram_transfer_in(1, 0, 1, 1, &second);
+    metal->vram_upload_open(0);
+    metal_renderer_sync_cpu_scanout();
+    assert(vram[0] == fill && vram[1] == second);
+}
+
 static void test_present(const GpuRenderBackend *metal) {
     /* The scanout crosses both VRAM edges. Downsampling an integer scale
      * should recover the original texels, including those past the wrap. */
@@ -335,6 +370,7 @@ int main(void) {
         printf("SKIP no Metal device with read-write textures\n");
         return 77;
     }
+    test_ordered_uploads(metal);
     test_present(metal);
     test_pgxp(metal);
     test_pgxp_depth_colour_seams(metal);

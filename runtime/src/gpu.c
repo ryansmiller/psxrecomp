@@ -1027,6 +1027,9 @@ uint32_t psx_ws_cull_lui_hi(uint32_t imm) {
 int psx_ws_cull_bltz_hi(uint32_t v) {
     return psx_ws_cull_bltz_hi_value(v, psx_ws_x_margin());
 }
+int psx_ws_cull_bgez_hi(uint32_t v) {
+    return psx_ws_cull_bgez_hi_value(v, psx_ws_x_margin());
+}
 /* Per-primitive X-reject bound ([widescreen.cull] xclip_load_sites). While
  * the margins are revealed the reject is disabled (INT32_MAX passes every
  * ANDI-masked u16 screen X, including wrapped off-left coords at 655xx); the
@@ -2816,6 +2819,186 @@ int gpu_ws_background_stretch_active(void) {
  * viewport. Keep their wide composite intact, just like explicit packet tags. */
 static int ws_nw_phase_backdrop = 0;
 static int ws_nw_flat_backdrop = 0;
+
+/* ---- Native-wide full-height viewports ------------------------------------
+ * A title can register a 3D viewport draw area that is shorter than its
+ * display buffer (FF7 battle: rows 8..165 of a 240-row buffer, its HUD below)
+ * together with the buffer rows ("band") it belongs to. Only the wide mirror
+ * changes, never canonical VRAM or any 4:3 output:
+ *  - primitives drawn under exactly that draw area mirror into the whole band
+ *    instead of the draw area's rows (gpu_ws_full_height_rows, a pure function
+ *    of the draw area that every backend's wide row clip asks);
+ *  - while a band is live (its viewport was used within FH_LIVE_FRAMES), the
+ *    canonical centre copy is off (full composite), so the band's other rows
+ *    are composited from mirrors in submission order, the HUD over the 3D;
+ *  - the viewport's own clear FILL clears the whole band of the wide surface;
+ *  - an opaque flat rect covering a draw area that lies in the band but
+ *    outside the viewport (the HUD background clear) is not mirrored, so the
+ *    3D extension stays behind the HUD;
+ *  - a FILL that overlaps a live band without matching its viewport, or
+ *    FH_LIVE_FRAMES without the viewport, ends the band and clears the band
+ *    rows outside the viewport in the wide surface. */
+#define FH_MAX_AREAS 4
+#define FH_LIVE_FRAMES 120u
+typedef struct {
+    int x0, y0, x1, y1;      /* viewport draw area (inclusive, VRAM) */
+    int by0, by1;            /* band rows (inclusive) */
+    int live;
+    uint32_t seen;           /* frame the viewport was last used */
+} WsFullHeightArea;
+static WsFullHeightArea ws_fh[FH_MAX_AREAS];
+static int ws_fh_n = 0;
+
+static void ws_fh_end(WsFullHeightArea *a) {
+    if (!a->live) return;
+    a->live = 0;
+    if (!ws_native_wide_active()) return;
+    if (a->y0 > a->by0) gr_wide_clear(a->x0, a->by0, a->y0 - a->by0, 0);
+    if (a->by1 > a->y1) gr_wide_clear(a->x0, a->y1 + 1, a->by1 - a->y1, 0);
+}
+
+int psx_mod_add_native_wide_full_height_area(int x0, int y0, int x1, int y1,
+                                             int band_y0, int band_y1) {
+    if (ws_fh_n >= FH_MAX_AREAS || x0 < 0 || x1 < x0 || x1 > 1023 ||
+        y0 < 0 || y1 < y0 || y1 > 511 || band_y0 < 0 || band_y0 > y0 ||
+        band_y1 < y1 || band_y1 > 511) return 0;
+    WsFullHeightArea *a = &ws_fh[ws_fh_n++];
+    memset(a, 0, sizeof *a);
+    a->x0 = x0; a->y0 = y0; a->x1 = x1; a->y1 = y1;
+    a->by0 = band_y0; a->by1 = band_y1;
+    return 1;
+}
+
+void psx_mod_clear_native_wide_full_height_areas(void) {
+    for (int i = 0; i < ws_fh_n; i++) ws_fh_end(&ws_fh[i]);
+    ws_fh_n = 0;
+}
+
+static WsFullHeightArea *ws_fh_match(int x0, int y0, int x1, int y1) {
+    for (int i = 0; i < ws_fh_n; i++) {
+        WsFullHeightArea *a = &ws_fh[i];
+        if (a->x0 == x0 && a->y0 == y0 && a->x1 == x1 && a->y1 == y1) return a;
+    }
+    return NULL;
+}
+
+int gpu_ws_full_height_rows(int x0, int y0, int x1, int y1, int *row0, int *row1) {
+    const WsFullHeightArea *a = ws_fh_match(x0, y0, x1, y1);
+    if (!a) return 0;
+    *row0 = a->by0;
+    *row1 = a->by1;
+    return 1;
+}
+
+static int ws_fh_any_live(void) {
+    for (int i = 0; i < ws_fh_n; i++) if (ws_fh[i].live) return 1;
+    return 0;
+}
+
+/* Vertical trivial-reject sites (psx_mod_set_native_wide_y_cull_sites): a
+ * renderer that rejects a polygon when every vertex is above the top or below
+ * the bottom of its 3D viewport, with screen Y in the high half of a register.
+ * While a full-height band is live the edges move out by the rows the band adds
+ * above and below the viewport, so geometry reaching those rows is drawn. Only
+ * the dirty-RAM interpreter applies them; each site is bound to its full
+ * instruction word. Identity at 4:3 and whenever no band is live. */
+#define WS_YCULL_MAX 32
+static uint32_t ws_ycull_addr[WS_YCULL_MAX], ws_ycull_word[WS_YCULL_MAX];
+static int ws_ycull_n;
+
+void psx_mod_set_native_wide_y_cull_sites(const uint32_t *addresses,
+                                          const uint32_t *expected, int count) {
+    ws_ycull_n = 0;
+    if (!addresses || !expected || count <= 0) return;
+    for (int i = 0; i < count && ws_ycull_n < WS_YCULL_MAX; i++) {
+        ws_ycull_addr[ws_ycull_n] = addresses[i] & 0x1FFFFFFFu;
+        ws_ycull_word[ws_ycull_n++] = expected[i];
+    }
+}
+
+int psx_ws_is_y_cull_site(uint32_t pc, uint32_t insn) {
+    if (!ws_ycull_n) return 0;
+    pc &= 0x1FFFFFFFu;
+    for (int i = 0; i < ws_ycull_n; i++)
+        if (ws_ycull_addr[i] == pc) return ws_ycull_word[i] == insn;
+    return 0;
+}
+
+/* Rows a live band adds above (bottom = 0) or below (bottom = 1) its viewport. */
+static int ws_y_cull_margin(int bottom) {
+    if (!ws_fh_n || !ws_native_wide_active()) return 0;
+    int m = 0;
+    for (int i = 0; i < ws_fh_n; i++) {
+        const WsFullHeightArea *a = &ws_fh[i];
+        if (!a->live) continue;
+        const int r = bottom ? a->by1 - a->y1 : a->y0 - a->by0;
+        if (r > m) m = r;
+    }
+    return m;
+}
+
+/* `lui rt, H`: a bottom edge kept as H << 16 moves down by the bottom rows. */
+uint32_t psx_ws_y_cull_lui(uint32_t imm) {
+    const int32_t edge = (int16_t)imm;
+    return (uint32_t)(edge > 0 ? edge + ws_y_cull_margin(1) : edge) << 16;
+}
+
+/* `bltz`/`bgez` on Y in the high half: above the top edge only past the rows
+ * the band adds above the viewport. */
+int psx_ws_y_cull_above(uint32_t v) {
+    return (int32_t)v < -(ws_y_cull_margin(0) * 65536);
+}
+
+/* The draw area changed: a registered viewport keeps its band live. */
+static void ws_fh_note_area(int x0, int y0, int x1, int y1) {
+    WsFullHeightArea *a = ws_fh_n ? ws_fh_match(x0, y0, x1, y1) : NULL;
+    if (!a || !ws_native_wide_active()) return;
+    a->live = 1;
+    a->seen = (uint32_t)s_frame_count;
+}
+
+/* A FILL: returns 1 when it was the viewport's clear and the whole band of the
+ * wide surface was cleared (the caller then skips its own wide clear). */
+static int ws_fh_fill(int x, int y, int w, int h, uint16_t color) {
+    if (!ws_fh_n || !ws_native_wide_active() || w <= 0 || h <= 0) return 0;
+    WsFullHeightArea *hit = NULL;
+    for (int i = 0; i < ws_fh_n; i++) {
+        WsFullHeightArea *a = &ws_fh[i];
+        if (a->x0 == x && a->y0 == y && a->x1 == x + w - 1 && a->y1 == y + h - 1) {
+            hit = a;
+            continue;
+        }
+        if (a->live && x <= a->x1 && x + w - 1 >= a->x0 &&
+            y <= a->by1 && y + h - 1 >= a->by0) ws_fh_end(a);
+    }
+    if (!hit) return 0;
+    hit->live = 1;
+    hit->seen = (uint32_t)s_frame_count;
+    gr_wide_clear(hit->x0, hit->by0, hit->by1 - hit->by0 + 1, color);
+    return 1;
+}
+
+/* An opaque flat rect covering the whole draw area, where that area is part
+ * of a live band but not its viewport: the band's HUD background clear. */
+static int ws_fh_skip_clear_rect(int x, int y, int w, int h, int semi,
+                                 int ax0, int ay0, int ax1, int ay1) {
+    if (!ws_fh_n || semi || !ws_native_wide_active()) return 0;
+    if (x > ax0 || y > ay0 || x + w - 1 < ax1 || y + h - 1 < ay1) return 0;
+    for (int i = 0; i < ws_fh_n; i++) {
+        const WsFullHeightArea *a = &ws_fh[i];
+        if (!a->live || ax0 < a->x0 || ax1 > a->x1 || ay0 < a->by0 || ay1 > a->by1) continue;
+        if (ay1 < a->y0 || ay0 > a->y1) return 1;
+    }
+    return 0;
+}
+
+static void ws_fh_vblank(void) {
+    const uint32_t f = (uint32_t)s_frame_count;
+    for (int i = 0; i < ws_fh_n; i++)
+        if (ws_fh[i].live && (!ws_native_wide_active() || f - ws_fh[i].seen > FH_LIVE_FRAMES))
+            ws_fh_end(&ws_fh[i]);
+}
+
 int gpu_ws_background_requires_full_composite(void) {
     /* Freshness governs reuse of a packet address, not the lifetime of the
      * pixels it produced. A slow game frame or a held display buffer can keep
@@ -2823,7 +3006,8 @@ int gpu_ws_background_requires_full_composite(void) {
      * once a composite has been tagged; GPU reset/snapshot restore clears the
      * latch together with the tags. Never modify the packet freshness guard. */
     return ws_native_wide_configured() &&
-           (ws_background_tags_used || ws_nw_phase_backdrop || ws_nw_flat_backdrop);
+           (ws_background_tags_used || ws_nw_phase_backdrop || ws_nw_flat_backdrop ||
+            ws_fh_any_live());
 }
 
 static int ws_nw_explicit_background(void) {
@@ -4592,6 +4776,7 @@ void gpu_vblank_flush_present(void) {
 
 void gpu_vblank_tick(void) {
     lcf ^= 1;
+    ws_fh_vblank();
     gpu_timeline_note(GTL_VBLANK, lcf, 0);
     /* GPUSTAT.13 (interlace FIELD): on real hardware this alternates per
      * field while GP1(08h) vertical interlace is on, in antiphase with the
@@ -5401,11 +5586,26 @@ static inline void draw_area_host_x_bounds(int32_t *left, int32_t *right) {
     }
 }
 
+/* Rows a primitive may reach: the guest draw area, or in native-wide output
+ * a registered full-height viewport's band (its mirror fills the band; the
+ * canonical draw keeps the guest clip). */
+static inline void draw_area_host_y_bounds(int32_t *top, int32_t *bottom) {
+    *top = (int32_t)draw_area_top;
+    *bottom = (int32_t)draw_area_bottom;
+    int b0, b1;
+    if (ws_fh_n && ws_native_wide_active() &&
+        gpu_ws_full_height_rows((int)draw_area_left, (int)draw_area_top,
+                                (int)draw_area_right, (int)draw_area_bottom, &b0, &b1)) {
+        *top = b0;
+        *bottom = b1;
+    }
+}
+
 static inline int draw_area_out_point(int32_t x, int32_t y) {
-    int32_t left, right;
+    int32_t left, right, top, bottom;
     draw_area_host_x_bounds(&left, &right);
-    return x < left || x > right
-        || y < (int32_t)draw_area_top  || y > (int32_t)draw_area_bottom;
+    draw_area_host_y_bounds(&top, &bottom);
+    return x < left || x > right || y < top || y > bottom;
 }
 
 static inline int draw_area_out_bbox(const int32_t *vx, const int32_t *vy, int n) {
@@ -5416,20 +5616,18 @@ static inline int draw_area_out_bbox(const int32_t *vx, const int32_t *vy, int n
         if (vy[i] < miny) miny = vy[i];
         if (vy[i] > maxy) maxy = vy[i];
     }
-    int32_t left, right;
+    int32_t left, right, top, bottom;
     draw_area_host_x_bounds(&left, &right);
-    return maxx < left || minx > right
-        || maxy < (int32_t)draw_area_top  || miny > (int32_t)draw_area_bottom;
+    draw_area_host_y_bounds(&top, &bottom);
+    return maxx < left || minx > right || maxy < top || miny > bottom;
 }
 
 static inline int draw_area_out_rect(int32_t x, int32_t y, int w, int h) {
     if (w <= 0 || h <= 0) return 1;
-    int32_t left, right;
+    int32_t left, right, top, bottom;
     draw_area_host_x_bounds(&left, &right);
-    return (x + w - 1) < left
-        || x > right
-        || (y + h - 1) < (int32_t)draw_area_top
-        || y > (int32_t)draw_area_bottom;
+    draw_area_host_y_bounds(&top, &bottom);
+    return (x + w - 1) < left || x > right || (y + h - 1) < top || y > bottom;
 }
 
 /* Rasterize a flat-shaded triangle using DDA scanline fill.
@@ -6221,6 +6419,14 @@ static void gp0_exec_mono_rect(void) {
     x0 += draw_offset_x; y0 += draw_offset_y;
     if (draw_area_out_rect(x0, y0, w, h)) return;
     gr_set_semi_transparency(semi_trans, (int)semi_transparency);
+    if (ws_fh_skip_clear_rect(x0, y0, w, h, semi_trans, (int)draw_area_left,
+                              (int)draw_area_top, (int)draw_area_right,
+                              (int)draw_area_bottom)) {
+        gr_wide_disable_target();
+        gr_draw_flat_rect(x0, y0, w, h, color);
+        ws_nw_sync_target();
+        return;
+    }
     gr_draw_flat_rect(x0, y0, w, h, color);
 }
 
@@ -6535,7 +6741,8 @@ static void gp0_exec_fill_rect(void) {
         (ws_is_fb_base(dst_x) ||
          (ws_local_viewport_draw_target(&local_base) &&
           dst_x == (uint32_t)local_base))) {
-        gr_wide_clear((int)dst_x, (int)dst_y, (int)height, color16);
+        if (!ws_fh_fill((int)dst_x, (int)dst_y, (int)width, (int)height, color16))
+            gr_wide_clear((int)dst_x, (int)dst_y, (int)height, color16);
     }
 }
 
@@ -6581,6 +6788,8 @@ static void gp0_exec_draw_area_tl(void) {
     split_trace_note_draw_area();
     gr_set_draw_area((int)draw_area_left, (int)draw_area_top,
                      (int)draw_area_right, (int)draw_area_bottom);
+    ws_fh_note_area((int)draw_area_left, (int)draw_area_top,
+                    (int)draw_area_right, (int)draw_area_bottom);
     ws_nw_sync_target();  /* back buffer (draw_area_left) → wide mirror surface */
     gpu_timeline_note(GTL_DRAW_AREA, draw_area_left, draw_area_top);
 }
@@ -6595,6 +6804,8 @@ static void gp0_exec_draw_area_br(void) {
     split_trace_note_draw_area();
     gr_set_draw_area((int)draw_area_left, (int)draw_area_top,
                      (int)draw_area_right, (int)draw_area_bottom);
+    ws_fh_note_area((int)draw_area_left, (int)draw_area_top,
+                    (int)draw_area_right, (int)draw_area_bottom);
     ws_nw_sync_target();  /* back buffer (draw_area_left) → wide mirror surface */
 }
 

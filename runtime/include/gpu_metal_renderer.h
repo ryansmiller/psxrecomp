@@ -26,6 +26,8 @@ void metal_renderer_pgxp_present(void);
 int metal_renderer_pgxp_stats(uint64_t *tested, uint64_t *expanded, uint64_t clears[5]);
 /* Submits queued GPU work and waits for it. */
 void metal_renderer_finish(void);
+void metal_renderer_submit_uploads(void);
+void metal_renderer_sync_cpu_scanout(void);
 /* Direct present: two IOSurface-backed CVPixelBufferRefs (index 0 and 1)
  * of at least width x height (BGRA) that the window's SDL textures wrap, or
  * NULL. The backend keeps ownership. present_direct writes display rect
@@ -39,6 +41,13 @@ void *metal_renderer_present_pixel_buffer(int index, int width, int height);
 int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
                                   int out_w, int out_h, int aa, int linear,
                                   int *img_w, int *img_h);
+/* As present_direct, from the native-wide surface of the display buffer at
+ * VRAM x base_x: all of its columns, rows dy .. dy + dh - 1. Its centre is
+ * first refreshed from the canonical frame. 0 when the buffer has no wide
+ * surface yet. */
+int metal_renderer_present_wide_direct(int index, int base_x, int dy, int dh,
+                                       int out_w, int out_h, int aa, int linear,
+                                       int *img_w, int *img_h);
 
 #ifdef __cplusplus
 }

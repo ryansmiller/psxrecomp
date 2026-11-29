@@ -481,6 +481,14 @@ uint32_t psx_ws_clip_edge_x(uint32_t v, uint32_t w);
  * 4:3. */
 uint32_t psx_ws_cull_lui_hi(uint32_t imm);
 int  psx_ws_cull_bltz_hi(uint32_t v);
+/* The paired `bgez` keep on the same form: taken while SX >= -margin. */
+int  psx_ws_cull_bgez_hi(uint32_t v);
+/* psx_mod_set_native_wide_y_cull_sites (interpreter): site check bound to the
+ * instruction word, the widened `lui` bottom edge, and the widened "above the
+ * top" test for screen Y in the high half. */
+int  psx_ws_is_y_cull_site(uint32_t pc, uint32_t insn);
+uint32_t psx_ws_y_cull_lui(uint32_t imm);
+int  psx_ws_y_cull_above(uint32_t v);
 void gpu_ws_set_cull_screen_x_sites(const uint32_t *sites, int nsites);
 int  psx_ws_is_cull_screen_x_site(uint32_t pc);
 int  psx_ws_cull_vxrange(uint32_t x, uint32_t imm);
@@ -638,6 +646,11 @@ int gpu_ws_native_wide_projection_correction(uint64_t *vertices);
  * canonical 4:3 framebuffer. Intended for flat-colour sky/water backdrops. */
 void gpu_ws_set_nw_flat_backdrop(int on);
 int  gpu_ws_nw_flat_backdrop_enabled(void);
+/* Native-wide full-height viewports (psx_mod_add_native_wide_full_height_area):
+ * when (x0,y0)-(x1,y1) is a registered viewport draw area, its band rows for
+ * the wide mirror's row clip. A pure function of the draw area and the
+ * registration, so a render thread may ask with its replayed draw area. */
+int  gpu_ws_full_height_rows(int x0, int y0, int x1, int y1, int *row0, int *row1);
 /* Stretch the title-opted textured pre-3D backdrop phase in the wide mirror. */
 void gpu_ws_set_nw_phase_backdrop(int on);
 

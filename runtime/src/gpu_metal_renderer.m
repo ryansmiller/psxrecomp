@@ -21,6 +21,7 @@
 
 #import <Metal/Metal.h>
 
+#include "psx_metal_timing.h"
 #include "gpu_metal_renderer.h"
 #include "gpu_sw_renderer.h"
 #include "crash_trace.h"
@@ -120,13 +121,14 @@ static NSString *const k_source =
     "        }\n"
     "    }\n"
     "}\n"
-    /* Display decode at internal resolution, as sw_render_display_hires. */
+    /* Display decode at internal resolution, as sw_render_display_hires.
+     * Coordinates wrap at the source: VRAM or a native-wide surface. */
     "kernel void export_hires(texture2d<float, access::read> hr [[texture(0)]],\n"
     "                         device uint *out [[buffer(0)]], constant Op &o [[buffer(1)]],\n"
     "                         uint2 g [[thread_position_in_grid]]) {\n"
     "    uint S = o.scale;\n"
     "    if (g.x >= uint(o.w) * S || g.y >= uint(o.h) * S) return;\n"
-    "    uint2 p = uint2((uint(o.x) * S + g.x) % (1024u * S), (uint(o.y) * S + g.y) % (512u * S));\n"
+    "    uint2 p = uint2((uint(o.x) * S + g.x) % hr.get_width(), (uint(o.y) * S + g.y) % hr.get_height());\n"
     "    float4 c = hr.read(p);\n"
     "    uint r = uint(rint(c.r * 255.0)) >> 3, gg = uint(rint(c.g * 255.0)) >> 3;\n"
     "    uint b = uint(rint(c.b * 255.0)) >> 3;\n"
@@ -145,7 +147,7 @@ static NSString *const k_source =
     "        if ((o.flags & 1u) && g.y == uint(o.h) * S) out.write(float4(0.0, 0.0, 0.0, 1.0), g);\n"
     "        return;\n"
     "    }\n"
-    "    uint2 p = uint2((uint(o.x) * S + g.x) % (1024u * S), (uint(o.y) * S + g.y) % (512u * S));\n"
+    "    uint2 p = uint2((uint(o.x) * S + g.x) % hr.get_width(), (uint(o.y) * S + g.y) % hr.get_height());\n"
     "    float4 c = hr.read(p);\n"
     "    uint r = uint(rint(c.r * 255.0)) >> 3, gg = uint(rint(c.g * 255.0)) >> 3;\n"
     "    uint b = uint(rint(c.b * 255.0)) >> 3;\n"
@@ -265,11 +267,57 @@ static NSString *const k_source =
     "    uint b = uint(c.b * 255.0 + 0.5) >> 3;\n"
     "    raw[ny * 1024u + nx] = ushort(r | (gg << 5) | (b << 10) | (c.a >= 0.5 ? 0x8000u : 0u));\n"
     "}\n"
+    /* Native-wide surfaces (gpu_sw_renderer.c g_wide_*): a rect fill in
+     * surface pixels, for gr_wide_clear and gr_wide_clear_margins. */
+    "kernel void wide_fill(texture2d<float, access::write> t [[texture(0)]],\n"
+    "                      constant Op &o [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    if (g.x >= uint(o.w) || g.y >= uint(o.h)) return;\n"
+    "    t.write(rgba(o.color), uint2(uint(o.x) + g.x, uint(o.y) + g.y));\n"
+    "}\n"
+    /* The fast path's centre: canonical image columns into a wide surface
+     * (surface pixels: sx source x, x destination x). */
+    "kernel void wide_center(texture2d<float, access::read> hr [[texture(0)]],\n"
+    "                        texture2d<float, access::write> t [[texture(1)]],\n"
+    "                        constant Op &o [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    if (g.x >= uint(o.w) || g.y >= uint(o.h)) return;\n"
+    "    t.write(hr.read(uint2(uint(o.sx) + g.x, g.y)), uint2(uint(o.x) + g.x, g.y));\n"
+    "}\n"
+    /* gr_wide_feedback_rect, as gpu_gl_renderer.c's FB_FS: copy another
+     * buffer's wide surface (surface pixels; sx, sy may leave it) into this
+     * one. Texel 0x0000 is transparent and the rest count as bit 15 set.
+     * Colour truncates to 5 bits, modulates unless flags 1 (raw) and blends
+     * with semi mode (flags >> 4) - 1. */
+    "kernel void wide_feedback(texture2d<float, access::read_write> dst [[texture(0)]],\n"
+    "                          texture2d<float, access::read> src [[texture(1)]],\n"
+    "                          constant Op &o [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    if (g.x >= uint(o.w) || g.y >= uint(o.h)) return;\n"
+    "    int2 sp = int2(o.sx + int(g.x), o.sy + int(g.y));\n"
+    "    if (sp.x < 0 || sp.y < 0 || sp.x >= int(src.get_width()) || sp.y >= int(src.get_height())) return;\n"
+    "    float4 c = src.read(uint2(sp));\n"
+    "    if (c.a < 0.5 && all(c.rgb == float3(0.0))) return;\n"
+    "    float3 rgb = floor(floor(c.rgb * 255.0 + 0.5) / 8.0) * (8.0 / 255.0);\n"
+    "    if (!(o.flags & 1u)) {\n"
+    "        float3 m = float3(float(o.color & 255u), float((o.color >> 8) & 255u), float((o.color >> 16) & 255u));\n"
+    "        rgb = clamp(rgb * m / 255.0 * 2.0, 0.0, 1.0);\n"
+    "    }\n"
+    "    uint2 d = uint2(uint(o.x) + g.x, uint(o.y) + g.y);\n"
+    "    uint semi = (o.flags >> 4) & 7u;\n"
+    "    if (semi != 0u) {\n"
+    "        float3 b = dst.read(d).rgb;\n"
+    "        const float half_ = 128.0 / 255.0, quarter = 64.0 / 255.0;\n"
+    "        if (semi == 1u) rgb = b * half_ + rgb * half_;\n"
+    "        else if (semi == 2u) rgb = b + rgb;\n"
+    "        else if (semi == 3u) rgb = b - rgb;\n"
+    "        else rgb = b + rgb * quarter;\n"
+    "        rgb = clamp(rgb, 0.0, 1.0);\n"
+    "    }\n"
+    "    dst.write(float4(rgb, 1.0), d);\n"
+    "}\n"
     /* Primitives, as gpu_gl_renderer.c's GEO and TEX programs. Blending and
      * the mask check read the destination in the shader (Apple GPUs keep
      * per-pixel submission order), so every mode is one pass. */
     "struct Vtx { float2 pos, uv; float4 col; uint flags, page, clut, twin; int4 lim; float sz; };\n"
-    "struct U { float shift; uint scale, dither, depth_only; float zbias; };\n"
+    "struct U { float shift; uint scale, dither, depth_only; float zbias, xoff, xhalf, xscale, xcenter; };\n"
     "struct VOut {\n"
     "    float4 position [[position]];\n"
     "    float2 uv [[center_no_perspective]];\n"
@@ -286,7 +334,15 @@ static NSString *const k_source =
     "    float w = (x.flags & 4096u) ? 1.0 / x.col.a : ((x.flags & 8192u) ? x.sz / 1024.0 : 1.0);\n"
     "    float sz = max(x.sz * (1.0 - u.zbias) - (u.zbias > 0.0 ? 48.0 : 0.0), 1.0);\n"
     "    float z = x.sz > 0.0 ? 1.0 - 256.0 / (sz + 256.0) : 0.0;\n"
-    "    o.position = float4((x.pos.x + u.shift) / 512.0 - 1.0, 1.0 - (x.pos.y + u.shift) / 256.0, z, 1.0) * w;\n"
+    /* Native-wide mirror (gpu_gl_renderer.c GEO_VS): translate by xoff into a
+     * surface 2 * xhalf wide, stretching 2D backdrops about xcenter by xscale
+     * (negative: only beyond the canonical edges). Canonical: 0, 512, 1, 0. */
+    "    float xb = x.pos.x;\n"
+    "    if (u.xscale < 0.0) {\n"
+    "        float s = -u.xscale, h = u.xhalf / s, l = u.xcenter - h, r = u.xcenter + h;\n"
+    "        if (xb < l) xb = l + (xb - l) * s; else if (xb > r) xb = r + (xb - r) * s;\n"
+    "    } else xb = (xb - u.xcenter) * u.xscale + u.xcenter;\n"
+    "    o.position = float4((xb + u.shift + u.xoff) / u.xhalf - 1.0, 1.0 - (x.pos.y + u.shift) / 256.0, z, 1.0) * w;\n"
     "    o.uv = x.uv; o.uv_perspective = x.uv; o.col = x.col.rgb; o.col_perspective = x.col.rgb; o.npos = x.pos;\n"
     "    o.flags = x.flags; o.page = x.page; o.clut = x.clut; o.twin = x.twin; o.lim = x.lim;\n"
     "    return o;\n"
@@ -446,7 +502,7 @@ static NSString *const k_source =
 static id<MTLDevice> s_device;
 static id<MTLCommandQueue> s_queue;
 static id<MTLComputePipelineState> s_fill, s_upload, s_gather, s_scatter, s_export, s_pack,
-    s_export_present, s_resolve_present, s_fxaa_present;
+    s_export_present, s_resolve_present, s_fxaa_present, s_wide_fill, s_wide_feedback, s_wide_center;
 static id<MTLRenderPipelineState> s_draw, s_draw_depth, s_write_depth;
 static id<MTLDepthStencilState> s_no_depth_test, s_test_depth, s_store_depth;
 static id<MTLRenderCommandEncoder> s_render;
@@ -454,8 +510,10 @@ static int s_render_has_depth;
 static id<MTLTexture> s_hr, s_scratch, s_depth;
 static id<MTLBuffer> s_raw, s_raw_scratch, s_staging, s_export_buf;
 static id<MTLCommandBuffer> s_command;
+static id<MTLCommandBuffer> s_submitted;
+static int s_upload_after_draws, s_upload_open;
 static id<MTLComputeCommandEncoder> s_encoder;
-static uint32_t s_staging_used;   /* bytes of s_staging queued since the last submit */
+static uint32_t s_staging_used;   /* bytes of s_staging reserved until completion */
 static uint16_t *s_vram;          /* gpu.c's array: the CPU mirror */
 static int s_scale = 1, s_ready;
 static int s_mask_set, s_mask_check;
@@ -559,6 +617,9 @@ static int device_ready(void) {
     s_export_present = pipeline(library, @"export_present");
     s_resolve_present = pipeline(library, @"resolve_present");
     s_fxaa_present = pipeline(library, @"fxaa_present");
+    s_wide_fill = pipeline(library, @"wide_fill");
+    s_wide_feedback = pipeline(library, @"wide_feedback");
+    s_wide_center = pipeline(library, @"wide_center");
     MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
     rd.vertexFunction = [library newFunctionWithName:@"draw_vs"];
     rd.fragmentFunction = [library newFunctionWithName:@"draw_fs"];
@@ -577,7 +638,7 @@ static int device_ready(void) {
     s_store_depth = [s_device newDepthStencilStateWithDescriptor:ds];
     s_queue = [s_device newCommandQueue];
     ok = s_fill && s_upload && s_gather && s_scatter && s_export && s_pack && s_export_present &&
-         s_resolve_present && s_fxaa_present &&
+         s_resolve_present && s_fxaa_present && s_wide_fill && s_wide_feedback && s_wide_center &&
          s_draw && s_draw_depth && s_write_depth && s_no_depth_test && s_test_depth &&
          s_store_depth && s_queue;
     return ok;
@@ -617,11 +678,15 @@ static id<MTLCommandBuffer> command(void) {
     return s_command;
 }
 
+static void wide_flush(void);
+static void wide_free_all(void);
+
 static id<MTLComputeCommandEncoder> compute(void) {
     if (s_render) {
         [s_render endEncoding];
         s_render = nil;
     }
+    wide_flush();   /* queued mirrors sample s_raw as it was when they were drawn */
     if (!s_encoder)
         s_encoder = [command() computeCommandEncoderWithDispatchType:MTLDispatchTypeSerial];
     return s_encoder;
@@ -713,8 +778,14 @@ static id<MTLRenderCommandEncoder> render(int depth_tested) {
     return s_render;
 }
 
-/* Submits queued work and waits for it. */
-void metal_renderer_finish(void) {
+typedef enum {
+    MetalFinishExplicit, MetalFinishReadPixel, MetalFinishReadTransfer,
+    MetalFinishWritePixel, MetalFinishWriteTransfer, MetalFinishResize,
+    MetalFinishStaging, MetalFinishCpuDisplay, MetalFinishDirectDisplay,
+    MetalFinishExportDisplay,
+} MetalFinishReason;
+
+static id<MTLCommandBuffer> close_command(void) {
     pack_drawn();
     if (s_render) {
         [s_render endEncoding];
@@ -724,14 +795,47 @@ void metal_renderer_finish(void) {
         [s_encoder endEncoding];
         s_encoder = nil;
     }
-    if (!s_command) return;
-    [s_command commit];
-    [s_command waitUntilCompleted];
-    if (s_command.status != MTLCommandBufferStatusCompleted)
-        psx_fatal_halt("Metal renderer: a command buffer failed");
+    wide_flush();
+    id<MTLCommandBuffer> closed = s_command;
     s_command = nil;
+    s_upload_after_draws = 0;
+    return closed;
+}
+
+/* Start work that an upload would previously have waited on. The staging
+ * allocation remains reserved until finish_for waits for the ordered queue. */
+void metal_renderer_submit_uploads(void) {
+    if (!s_upload_after_draws || s_submitted) return;
+    s_submitted = close_command();
+    [s_submitted commit];
+}
+
+/* Submits queued work and waits for it. */
+static void finish_for(MetalFinishReason reason) {
+    id<MTLCommandBuffer> pending = close_command();
+    id<MTLCommandBuffer> last = pending ?: s_submitted;
+    if (!last) return;
+    static PsxMetalTimingStream wait_stream;
+    const uint64_t wait_begin = psx_metal_timing_begin(&wait_stream, "renderer-command-wait");
+    [pending commit];
+    [last waitUntilCompleted];
+    if (wait_begin) {
+        const uint64_t wait_end = psx_metal_timing_now();
+        const uint64_t gpu_start = (uint64_t)(last.GPUStartTime * 1e9);
+        const uint64_t gpu_end = (uint64_t)(last.GPUEndTime * 1e9);
+        psx_metal_timing_record(&wait_stream, wait_begin, wait_end, gpu_start, gpu_end);
+        static PsxMetalTimingStream reason_stream;
+        const uint64_t reason_stamp = psx_metal_timing_begin(&reason_stream, "renderer-wait-reason");
+        psx_metal_timing_record(&reason_stream, reason_stamp, reason_stamp, reason, wait_begin);
+    }
+    if (last.status != MTLCommandBufferStatusCompleted ||
+        (s_submitted && s_submitted.status != MTLCommandBufferStatusCompleted))
+        psx_fatal_halt("Metal renderer: a command buffer failed");
+    s_submitted = nil;
     s_staging_used = 0;
 }
+
+void metal_renderer_finish(void) { finish_for(MetalFinishExplicit); }
 
 static void dispatch_on(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p,
                         const MetalOp *op, NSUInteger w, NSUInteger h) {
@@ -759,9 +863,9 @@ static void mark_stale(int y, int h) {
 }
 
 /* Brings the CPU mirror up to date with the GPU's native VRAM. */
-static void ensure_cpu(void) {
+static void ensure_cpu(MetalFinishReason reason) {
     if (!s_ready) return;
-    metal_renderer_finish();
+    finish_for(reason);
     if (!s_cpu_stale) return;
     const uint16_t *raw = s_raw.contents;
     memcpy(s_vram + (size_t)s_stale_y0 * VRAM_W, raw + (size_t)s_stale_y0 * VRAM_W,
@@ -776,7 +880,7 @@ static void queue_upload(int x, int y, int w, int h, const uint16_t *data) {
     if (!s_ready || w <= 0 || h <= 0) return;
     const size_t bytes = (size_t)w * h * sizeof(uint16_t);
     if (bytes > STAGING_BYTES) psx_fatal_halt("Metal renderer: upload larger than staging");
-    if (s_staging_used + bytes > STAGING_BYTES) metal_renderer_finish();
+    if (s_staging_used + bytes > STAGING_BYTES) finish_for(MetalFinishStaging);
     memcpy((uint8_t *)s_staging.contents + s_staging_used, data, bytes);
     MetalOp op = {0};
     op.x = x & (VRAM_W - 1);
@@ -801,7 +905,8 @@ static void mb_set_scale(int scale) {
     if (scale == s_scale && s_ready) return;
     s_scale = scale;
     if (s_vram && device_ready()) {
-        ensure_cpu();
+        ensure_cpu(MetalFinishResize);
+        wide_free_all();   /* gpu.c targets them again at the new scale */
         if (!allocate()) psx_fatal_halt("Metal renderer: surfaces did not allocate");
         queue_upload(0, 0, VRAM_W, VRAM_H, s_vram);
         memcpy(s_raw.contents, s_vram, (size_t)VRAM_W * VRAM_H * sizeof(uint16_t));
@@ -822,9 +927,13 @@ static void mb_init(uint16_t *vram) {
     /* GP1 reset resets draw state, but filtering is a host preference. */
     sw_set_texture_filter(s_tex_filter != 0);
     s_precise_valid = s_perspective_valid = s_depth_valid = 0;
-    s_drawn = 0;
+    s_drawn = s_upload_open = 0;
+    s_cpu_stale = 0;
+    s_stale_y0 = VRAM_H;
+    s_stale_y1 = -1;
     sw_get_draw_area(&s_clip[0], &s_clip[1], &s_clip[2], &s_clip[3]);
     s_ready = 0;
+    wide_free_all();
     if (!device_ready() || !allocate()) psx_fatal_halt("Metal renderer: initialization failed");
     memcpy(s_raw.contents, vram, (size_t)VRAM_W * VRAM_H * sizeof(uint16_t));
     queue_upload(0, 0, VRAM_W, VRAM_H, vram);
@@ -980,7 +1089,9 @@ typedef struct {
     float shift;
     uint32_t scale, dither, depth_only;
     float zbias;
+    float xoff, xhalf, xscale, xcenter;   /* native-wide mirror; canonical 0, 512, 1, 0 */
 } MetalU;
+_Static_assert(sizeof(MetalU) == 36, "Metal draw uniforms");
 
 enum {
     VF_TEXTURED = 1u, VF_RAW = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
@@ -1021,10 +1132,274 @@ static void pack_if_sampling(int base_x, int base_y, int depth, int cx, int cy) 
     if (hit) pack_drawn();
 }
 
+static void color5(uint16_t c, float *out) {
+    out[0] = (float)((c & 0x1F) << 3) / 255.0f;
+    out[1] = (float)(((c >> 5) & 0x1F) << 3) / 255.0f;
+    out[2] = (float)(((c >> 10) & 0x1F) << 3) / 255.0f;
+    out[3] = 1.0f;
+}
+
+/* ---- Native-wide compositor ----------------------------------------------
+ * As gpu_sw_renderer.c and gpu_gl_renderer.c: canonical VRAM (s_hr) stays
+ * faithful, and each primitive drawn into a display buffer is drawn again into
+ * that buffer's wide surface, keyed by its VRAM x origin, at local x =
+ * vram_x - base_x + offset + view shift. A surface is g_wide_w * S by 512 * S
+ * with rows unshifted. Rows clip to the draw area; columns clip only to the
+ * surface less the view padding, so geometry the widened projection places
+ * outside the 4:3 frame reaches the margins. As OpenGL's fast path does, a
+ * primitive entirely inside the 4:3 frame is not mirrored while the centre is
+ * canonical, and presenting copies the canonical frame into the centre.
+ *
+ * Mirrors are queued and drawn in one render pass per surface before the next
+ * compute work (which may write the s_raw they sample), a surface operation
+ * or a submit. Primitives keep their order without switching render targets
+ * for each one. Mirrors take no PGXP depth test; with the fast path the
+ * centre comes from the depth-tested canonical frame. */
+enum { WIDE_MAX_SURF = 4, WIDE_MAX_DIM = 16384 };
+static id<MTLTexture> s_wide_tex[WIDE_MAX_SURF];
+static int s_wide_base[WIDE_MAX_SURF] = {-1, -1, -1, -1};
+static int s_wide_w, s_wide_off;           /* native px; s_wide_w 0 = off */
+static int s_wide_cur = -1, s_wide_cur_base;
+static int s_view_enabled, s_view_shift, s_view_pad_left, s_view_pad_right;
+static int s_wide_suppress;                /* a full-frame overlay draws its own pass */
+static int s_wide_refused_logged;
+
+typedef struct {
+    int surf, n, line;
+    MTLScissorRect sc;
+    MetalU u;
+    MetalVtx v[6];
+} WideDraw;
+static WideDraw *s_wq;
+static int s_wq_n, s_wq_cap;
+
+extern int g_ws_bd_stretch_on, g_ws_bd_stretch_pct, g_ws_bd_phase_mode, g_ws_bd_phase_thresh;
+extern int g_ws_tex_edge_pct;
+extern int psx_ws_prim_in_backdrop(void);
+extern int psx_ws_prim_is_tagged(void);
+extern int gpu_ws_nw_flat_backdrop_enabled(void);
+extern int gpu_ws_netplay_local_viewport_width(void);
+extern int gpu_ws_background_requires_full_composite(void);
+extern int gpu_ws_full_height_rows(int x0, int y0, int x1, int y1, int *row0, int *row1);
+
+static void wide_flush(void) {
+    if (!s_wq_n) return;
+    if (s_render) {
+        [s_render endEncoding];
+        s_render = nil;
+    }
+    if (s_encoder) {
+        [s_encoder endEncoding];
+        s_encoder = nil;
+    }
+    for (int i = 0; i < s_wq_n;) {
+        const int surf = s_wq[i].surf;
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = s_wide_tex[surf];
+        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [command() renderCommandEncoderWithDescriptor:pass];
+        [e setRenderPipelineState:s_draw];
+        [e setFragmentBuffer:s_raw offset:0 atIndex:0];
+        for (; i < s_wq_n && s_wq[i].surf == surf; ++i) {
+            const WideDraw *d = &s_wq[i];
+            [e setScissorRect:d->sc];
+            [e setVertexBytes:d->v length:(NSUInteger)d->n * sizeof d->v[0] atIndex:0];
+            [e setVertexBytes:&d->u length:sizeof d->u atIndex:1];
+            [e setFragmentBytes:&d->u length:sizeof d->u atIndex:1];
+            [e drawPrimitives:d->line ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
+                  vertexStart:0 vertexCount:(NSUInteger)d->n];
+        }
+        [e endEncoding];
+    }
+    s_wq_n = 0;
+}
+
+static void wide_free_all(void) {
+    s_wq_n = 0;   /* their surfaces go too */
+    for (int i = 0; i < WIDE_MAX_SURF; ++i) {
+        s_wide_tex[i] = nil;
+        s_wide_base[i] = -1;
+    }
+    s_wide_cur = -1;
+}
+
+/* Fills a rect of surface pixels, in order with queued work. */
+static void wide_fill(int surf, int x, int y, int w, int h, uint16_t color) {
+    if (w <= 0 || h <= 0) return;
+    MetalOp op = {0};
+    op.x = x;
+    op.y = y;
+    op.w = w;
+    op.h = h;
+    op.color = color;
+    id<MTLComputeCommandEncoder> e = compute();
+    [e setTexture:s_wide_tex[surf] atIndex:0];
+    dispatch_on(e, s_wide_fill, &op, (NSUInteger)w, (NSUInteger)h);
+}
+
+/* The surface for base_x, allocating it (cleared to black) when allowed. */
+static int wide_surface(int base_x, int allocate) {
+    if (!s_ready || s_wide_w <= 0) return -1;
+    for (int i = 0; i < WIDE_MAX_SURF; ++i)
+        if (s_wide_tex[i] && s_wide_base[i] == base_x) return i;
+    if (!allocate) return -1;
+    const int W = s_wide_w * s_scale, H = VRAM_H * s_scale;
+    if (W > WIDE_MAX_DIM || H > WIDE_MAX_DIM) {
+        if (!s_wide_refused_logged) {
+            fprintf(stdout, "psxrecomp: Metal native-wide surface %dx%d at %dx exceeds the "
+                    "GPU limit %d; presenting 4:3\n", W, H, s_scale, WIDE_MAX_DIM);
+            s_wide_refused_logged = 1;
+        }
+        return -1;
+    }
+    for (int i = 0; i < WIDE_MAX_SURF; ++i) {
+        if (s_wide_tex[i]) continue;
+        MTLTextureDescriptor *d =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:(NSUInteger)W
+                                                              height:(NSUInteger)H
+                                                           mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate;
+        d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite |
+                  MTLTextureUsageRenderTarget;
+        s_wide_tex[i] = [s_device newTextureWithDescriptor:d];
+        if (!s_wide_tex[i]) return -1;
+        s_wide_base[i] = base_x;
+        wide_fill(i, 0, 0, W, H, 0);
+        return i;
+    }
+    return -1;   /* more display buffers than WIDE_MAX_SURF */
+}
+
+static int wide_dx(void) { return s_wide_off + s_view_shift - s_wide_cur_base; }
+
+/* Whether the centre columns [off, off + native_w) are the canonical frame,
+ * unshifted (gpu_gl_renderer.c wide_center_is_canonical). */
+static int wide_center_is_canonical(void) {
+    static int fast = -1;
+    if (fast < 0) {
+        const char *e = getenv("PSX_METAL_WIDE_FAST");
+        fast = !(e && strcmp(e, "0") == 0);
+    }
+    return fast && gpu_ws_netplay_local_viewport_width() <= 0 &&
+           !gpu_ws_background_requires_full_composite() && !s_view_enabled;
+}
+
+/* gpu_gl_renderer.c bd_prim_gate: whether the 2D backdrop stretch applies.
+ * kind: 0 flat or Gouraud triangle, 1 textured, 2 line. b: native bounds. */
+static int wide_gate(int kind, const int b[4]) {
+    if (s_wide_cur < 0 || s_wide_w <= 0 || !g_ws_bd_stretch_on) return 0;
+    if (kind == 2) return 0;
+    if (kind == 0 && gpu_ws_nw_flat_backdrop_enabled()) return 1;
+    if (g_ws_bd_phase_mode != 0) return psx_ws_prim_in_backdrop();
+    const int native_w = s_wide_w - 2 * s_wide_off;
+    if (native_w <= 0 || psx_ws_prim_is_tagged()) return 0;
+    if (b[0] < s_wide_cur_base - g_ws_bd_phase_thresh) return 0;
+    if (b[2] > s_wide_cur_base + native_w + g_ws_bd_phase_thresh) return 0;
+    return 1;
+}
+
+/* gpu_gl_renderer.c wide_bd_scale. */
+static void wide_bd_scale(int gate, float *out_scale, float *out_center) {
+    float scale = 1.0f, center = 0.0f;
+    const int native_w = s_wide_w - 2 * s_wide_off;
+    if (gate && g_ws_bd_stretch_on && native_w > 0) {
+        scale = g_ws_bd_stretch_pct > 0 ? (float)g_ws_bd_stretch_pct / 100.0f
+                                        : (float)s_wide_w / (float)native_w;
+        if (gate == 2)
+            scale = -(g_ws_tex_edge_pct > 0 ? (float)g_ws_tex_edge_pct / 100.0f : scale);
+        center = (float)s_wide_cur_base + (float)native_w / 2.0f;
+    }
+    *out_scale = scale;
+    *out_center = center;
+}
+
+/* Draw-area rows clipped to VRAM, or 0 when empty. */
+static int wide_rows(int *y0, int *y1) {
+    *y0 = s_clip[1] < 0 ? 0 : s_clip[1];
+    *y1 = s_clip[3] > VRAM_H - 1 ? VRAM_H - 1 : s_clip[3];
+    /* A registered full-height viewport fills its whole display band. */
+    int b0, b1;
+    if (gpu_ws_full_height_rows(s_clip[0], s_clip[1], s_clip[2], s_clip[3], &b0, &b1)) {
+        *y0 = b0;
+        *y1 = b1 > VRAM_H - 1 ? VRAM_H - 1 : b1;
+    }
+    return *y0 <= *y1;
+}
+
+static WideDraw *wide_push(void) {
+    if (s_wq_n == s_wq_cap) {
+        const int cap = s_wq_cap ? s_wq_cap * 2 : 1024;
+        WideDraw *grown = realloc(s_wq, (size_t)cap * sizeof *grown);
+        if (!grown) return NULL;
+        s_wq = grown;
+        s_wq_cap = cap;
+    }
+    WideDraw *d = &s_wq[s_wq_n++];
+    d->surf = s_wide_cur;
+    return d;
+}
+
+/* Queues the primitive's mirror into the current wide surface. */
+static void wide_mirror(const MetalVtx *v, int n, int line, const int b[4], int kind) {
+    if (s_wide_cur < 0 || s_wide_suppress || n > 6) return;
+    const int W = s_wide_w, S = s_scale;
+    const int gate = wide_gate(kind, b);
+    if (gate == 0 && wide_center_is_canonical()) {
+        const int native_w = W - 2 * s_wide_off;
+        if (native_w > 0 && b[0] >= s_wide_cur_base && b[2] < s_wide_cur_base + native_w)
+            return;   /* adds nothing to the margins */
+    }
+    int y0, y1;
+    if (!wide_rows(&y0, &y1) || b[1] > y1 || b[3] < y0) return;
+    const int x0 = s_view_pad_left, x1 = W - s_view_pad_right;
+    if (x1 <= x0) return;
+    float scale, center;
+    wide_bd_scale(gate, &scale, &center);
+    WideDraw *d = wide_push();
+    if (!d) return;
+    d->n = n;
+    d->line = line;
+    d->sc = (MTLScissorRect){(NSUInteger)x0 * S, (NSUInteger)y0 * S,
+                             (NSUInteger)(x1 - x0) * S, (NSUInteger)(y1 - y0 + 1) * S};
+    d->u = (MetalU){0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode, 0,
+                    0.0f, (float)wide_dx(), (float)W / 2.0f, scale, center};
+    memcpy(d->v, v, (size_t)n * sizeof *v);
+}
+
+/* A flat rect already in wide-surface coordinates: full width, draw-area
+ * rows (gpu_gl_renderer.c wide_flat_rect_direct). */
+static void wide_flat_rect(int wx, int y, int ww, int h, uint16_t c) {
+    int y0, y1;
+    if (s_wide_cur < 0 || ww <= 0 || h <= 0 || !wide_rows(&y0, &y1)) return;
+    WideDraw *d = wide_push();
+    if (!d) return;
+    const int S = s_scale, W = s_wide_w;
+    memset(d->v, 0, sizeof d->v);
+    const float x0 = (float)wx, fy0 = (float)y, x1 = (float)(wx + ww), fy1 = (float)(y + h);
+    const float xs[6] = {x0, x1, x0, x1, x0, x1}, ys[6] = {fy0, fy0, fy1, fy0, fy1, fy1};
+    const uint32_t f = prim_flags(semi_code(), 0);
+    for (int i = 0; i < 6; ++i) {
+        d->v[i].pos[0] = xs[i];
+        d->v[i].pos[1] = ys[i];
+        color5(c, d->v[i].col);
+        d->v[i].flags = f;
+    }
+    d->n = 6;
+    d->line = 0;
+    d->sc = (MTLScissorRect){0, (NSUInteger)y0 * S, (NSUInteger)W * S,
+                             (NSUInteger)(y1 - y0 + 1) * S};
+    d->u = (MetalU){0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode, 0,
+                    0.0f, 0.0f, (float)W / 2.0f, 1.0f, 0.0f};
+}
+
 /* Draws n vertices (triangles, or one line when line != 0) clipped to the
- * draw area. bx/by: the primitive's native bounding box. */
-static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth) {
+ * draw area, and queues their native-wide mirror. b: the primitive's native
+ * bounding box. kind: as wide_gate. */
+static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth, int kind) {
     if (!s_ready || n <= 0) return;
+    wide_mirror(v, n, line, b, kind);
     int x0 = s_clip[0], y0 = s_clip[1], x1 = s_clip[2], y1 = s_clip[3];
     if (x1 > VRAM_W - 1) x1 = VRAM_W - 1;
     if (y1 > VRAM_H - 1) y1 = VRAM_H - 1;
@@ -1051,7 +1426,7 @@ static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth) 
     sc.height = (NSUInteger)ch * S;
     [e setScissorRect:sc];
     MetalU u = {0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode,
-                0, depth ? s_depth_tolerance : 0.0f};
+                0, depth ? s_depth_tolerance : 0.0f, 0.0f, 512.0f, 1.0f, 0.0f};
     [e setVertexBytes:v length:(NSUInteger)n * sizeof *v atIndex:0];
     [e setVertexBytes:&u length:sizeof u atIndex:1];
     [e setFragmentBytes:&u length:sizeof u atIndex:1];
@@ -1147,13 +1522,6 @@ static void pgxp_triangle(MetalVtx v[3], int b[4], int depth, int textured,
     }
 }
 
-static void color5(uint16_t c, float *out) {
-    out[0] = (float)((c & 0x1F) << 3) / 255.0f;
-    out[1] = (float)(((c >> 5) & 0x1F) << 3) / 255.0f;
-    out[2] = (float)(((c >> 10) & 0x1F) << 3) / 255.0f;
-    out[3] = 1.0f;
-}
-
 /* Flat or Gouraud geometry: triangles (n = 3) or a line (n = 2). */
 static void geometry(const int *xs, const int *ys, const uint16_t *cs,
                      int n, int dither, int precise) {
@@ -1170,7 +1538,7 @@ static void geometry(const int *xs, const int *ys, const uint16_t *cs,
         const int projected = precise && s_depth_valid;
         const int depth = depth_for_triangle(semi_code(), projected);
         if (projected) pgxp_triangle(v, b, depth, 0, 0);
-        draw(v, 3, 0, b, depth);
+        draw(v, 3, 0, b, depth, 0);
         return;
     }
     bounds(xs, ys, n, b);
@@ -1181,7 +1549,7 @@ static void geometry(const int *xs, const int *ys, const uint16_t *cs,
             color5(cs[i], v[i].col);
             v[i].flags = f;
         }
-        draw(v, 2, 1, b, 0);
+        draw(v, 2, 1, b, 0, 2);
         return;
     }
     /* A quad one native pixel thick (gpu_gl_renderer.c line_to_quad). */
@@ -1211,7 +1579,7 @@ static void geometry(const int *xs, const int *ys, const uint16_t *cs,
         color5(cs[i & 1], v[i].col);
         v[i].flags = f;
     }
-    draw(v, 6, 0, b, 0);
+    draw(v, 6, 0, b, 0, 2);
 }
 
 /* A textured triangle (gpu_gl_renderer.c gpu_textured_triangle, nearest
@@ -1260,7 +1628,7 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
     const int projected = precise && s_depth_valid;
     const int depth_tested = depth_for_triangle(semi, projected);
     if (projected) pgxp_triangle(v, b, depth_tested, 1, perspective);
-    draw(v, 3, 0, b, depth_tested);
+    draw(v, 3, 0, b, depth_tested, 1);
     if (triangle) consume_triangle();
 }
 
@@ -1328,11 +1696,21 @@ static void mb_draw_shaded_textured_triangle(int x0, int y0, int u0, int v0, uin
 }
 static void mb_draw_flat_rect(int x, int y, int w, int h, uint16_t c) {
     if (w <= 0 || h <= 0) return;
+    /* A rect over the whole 4:3 frame (a pause dim or load fade) covers the
+     * whole wide surface too, as sw_draw_flat_rect does. */
+    const int native_w = s_wide_w - 2 * s_wide_off;
+    const int overlay = s_wide_cur >= 0 && native_w > 0 && x - s_wide_cur_base <= 0 &&
+                        x + w - s_wide_cur_base >= native_w;
+    if (overlay) {
+        wide_flat_rect(0, y, s_wide_w, h, c);
+        s_wide_suppress = 1;
+    }
     const uint16_t cs[3] = {c, c, c};
     const int xs1[3] = {x, x + w, x}, ys1[3] = {y, y, y + h};
     geometry(xs1, ys1, cs, 3, 0, 0);
     const int xs2[3] = {x + w, x, x + w}, ys2[3] = {y, y + h, y + h};
     geometry(xs2, ys2, cs, 3, 0, 0);
+    s_wide_suppress = 0;
 }
 static void mb_draw_textured_rect(int x, int y, int w, int h, int u, int v, uint16_t cx,
                                   uint16_t cy, uint16_t tp) {
@@ -1353,32 +1731,43 @@ static void mb_draw_shaded_line(int x0, int y0, uint16_t c0, int x1, int y1, uin
     geometry(xs, ys, cs, 2, 1, 0);
 }
 
+void metal_renderer_sync_cpu_scanout(void) {
+    /* An open GP0 upload has partial writes only in the CPU mirror. */
+    if (!s_upload_open && (s_cpu_stale || s_drawn)) ensure_cpu(MetalFinishCpuDisplay);
+}
+
 static int mb_render_display(uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
-    ensure_cpu();
+    ensure_cpu(MetalFinishCpuDisplay);
     return sw_render_display(out, pitch, dx, dy, dw, dh);
 }
 
-static int mb_render_display_hires(uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
+/* Reads native rect (dx, dy, dw, dh) of src at internal resolution, wrapping
+ * at src's size, as ARGB rows of out. */
+static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
     if (!s_ready || dw <= 0 || dh <= 0) return 0;
     const int S = s_scale, w = dw * S, h = dh * S;
     const NSUInteger bytes = (NSUInteger)w * h * 4;
     if (s_export_buf.length < bytes)
         s_export_buf = [s_device newBufferWithLength:bytes options:MTLResourceStorageModeShared];
     MetalOp op = {0};
-    op.x = dx & (VRAM_W - 1);
+    op.x = dx;
     op.y = dy & (VRAM_H - 1);
     op.w = dw;
     op.h = dh;
     op.scale = (uint32_t)S;
     id<MTLComputeCommandEncoder> e = encoder();
-    [e setTexture:s_hr atIndex:0];
+    [e setTexture:src atIndex:0];
     [e setBuffer:s_export_buf offset:0 atIndex:0];
     dispatch(s_export, &op, (NSUInteger)w, (NSUInteger)h);
-    metal_renderer_finish();
-    const uint32_t *src = s_export_buf.contents;
+    finish_for(MetalFinishExportDisplay);
+    const uint32_t *rows = s_export_buf.contents;
     for (int row = 0; row < h; ++row)
-        memcpy((uint8_t *)out + (size_t)row * pitch, src + (size_t)row * w, (size_t)w * 4);
+        memcpy((uint8_t *)out + (size_t)row * pitch, rows + (size_t)row * w, (size_t)w * 4);
     return w * h;
+}
+
+static int mb_render_display_hires(uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
+    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh);
 }
 
 /* ---- Direct present ------------------------------------------------------
@@ -1444,9 +1833,9 @@ static id<MTLTexture> present_mid(NSUInteger w, NSUInteger h) {
     return s_present_mid;
 }
 
-int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
-                                  int out_w, int out_h, int aa, int linear,
-                                  int *img_w, int *img_h) {
+/* Presents native rect (dx, dy, dw, dh) of src, wrapped to src's size. */
+static int present_from(id<MTLTexture> src, int index, int dx, int dy, int dw, int dh,
+                        int out_w, int out_h, int aa, int linear, int *img_w, int *img_h) {
     if (index < 0 || index > 1 || !s_ready || !s_present_tex[index] || dw <= 0 || dh <= 0)
         return 0;
     id<MTLTexture> target = s_present_tex[index];
@@ -1467,10 +1856,10 @@ int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
     id<MTLComputeCommandEncoder> e = encoder();
     if (w != iw || h != ih) {
         const uint32_t flags = 1u | (linear ? 0u : 4u) | (area ? 8u : 0u);
-        MetalPresent p = {{(float)((dx & (VRAM_W - 1)) * S), (float)((dy & (VRAM_H - 1)) * S)},
+        MetalPresent p = {{(float)(dx * S), (float)((dy & (VRAM_H - 1)) * S)},
                           {(float)iw, (float)ih}, {(uint32_t)w, (uint32_t)h}, flags, 0u};
         [e setComputePipelineState:s_resolve_present];
-        [e setTexture:s_hr atIndex:0];
+        [e setTexture:src atIndex:0];
         [e setTexture:first atIndex:1];
         [e setBytes:&p length:sizeof p atIndex:0];
         const NSUInteger tw = s_resolve_present.threadExecutionWidth;
@@ -1479,13 +1868,13 @@ int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
             threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
     } else {
         MetalOp op = {0};
-        op.x = dx & (VRAM_W - 1);
+        op.x = dx;
         op.y = dy & (VRAM_H - 1);
         op.w = dw;
         op.h = dh;
         op.scale = (uint32_t)S;
         op.flags = 1u;
-        [e setTexture:s_hr atIndex:0];
+        [e setTexture:src atIndex:0];
         [e setTexture:first atIndex:1];
         dispatch(s_export_present, &op, (NSUInteger)iw, (NSUInteger)ih + 1u);
     }
@@ -1501,34 +1890,180 @@ int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
             threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
     }
     /* SDL samples the surface on its own queue: the image must be complete. */
-    metal_renderer_finish();
+    finish_for(MetalFinishDirectDisplay);
     if (img_w) *img_w = w;
     if (img_h) *img_h = h;
     return 1;
 }
 
+int metal_renderer_present_direct(int index, int dx, int dy, int dw, int dh,
+                                  int out_w, int out_h, int aa, int linear,
+                                  int *img_w, int *img_h) {
+    return present_from(s_hr, index, dx & (VRAM_W - 1), dy, dw, dh, out_w, out_h, aa, linear,
+                        img_w, img_h);
+}
+
+/* ---- Native-wide compositor: backend operations ------------------------- */
+
+/* The fast path's centre: the canonical frame's columns, all rows (both
+ * vertical buffer bands), as gpu_gl_renderer.c wide_blit_center. */
+static void wide_blit_center(int surf) {
+    const int native_w = s_wide_w - 2 * s_wide_off;
+    if (!wide_center_is_canonical() || native_w <= 0) return;
+    const int S = s_scale, base = s_wide_base[surf];
+    int cw = native_w;
+    if (base + cw > VRAM_W) cw = VRAM_W - base;
+    if (base < 0 || cw <= 0) return;
+    MetalOp op = {0};
+    op.sx = base * S;
+    op.x = s_wide_off * S;
+    op.w = cw * S;
+    op.h = VRAM_H * S;
+    id<MTLComputeCommandEncoder> e = compute();
+    [e setTexture:s_hr atIndex:0];
+    [e setTexture:s_wide_tex[surf] atIndex:1];
+    dispatch_on(e, s_wide_center, &op, (NSUInteger)op.w, (NSUInteger)op.h);
+}
+
+int metal_renderer_present_wide_direct(int index, int base_x, int dy, int dh,
+                                       int out_w, int out_h, int aa, int linear,
+                                       int *img_w, int *img_h) {
+    const int surf = wide_surface(base_x, 0);
+    if (surf < 0) return 0;
+    wide_blit_center(surf);
+    return present_from(s_wide_tex[surf], index, 0, dy, s_wide_w, dh, out_w, out_h, aa, linear,
+                        img_w, img_h);
+}
+
+static void mb_wide_configure(int wide_w, int offset) {
+    if (wide_w <= 0) {
+        wide_free_all();
+        s_wide_w = s_wide_off = 0;
+        return;
+    }
+    if (wide_w != s_wide_w) {
+        wide_free_all();
+        s_wide_refused_logged = 0;
+    }
+    s_wide_w = wide_w;
+    s_wide_off = offset;
+}
+
+/* Queued mirrors carry their own translation, so no flush is needed. */
+static void mb_wide_set_view(int enabled, int shift, int pad_left, int pad_right) {
+    if (!enabled) shift = pad_left = pad_right = 0;
+    s_view_enabled = enabled;
+    s_view_shift = shift;
+    s_view_pad_left = pad_left;
+    s_view_pad_right = pad_right;
+}
+
+static void mb_wide_set_target(int base_x) {
+    s_wide_cur = wide_surface(base_x, 1);
+    s_wide_cur_base = base_x;
+}
+
+static void mb_wide_disable_target(void) { s_wide_cur = -1; }
+
+/* Clamps native rows [y, y + h) to surface rows [*y0, *y1). */
+static int wide_surface_rows(int y, int h, int *y0, int *y1) {
+    const int S = s_scale, H = VRAM_H * S;
+    *y0 = y * S;
+    *y1 = (y + h) * S;
+    if (*y0 < 0) *y0 = 0;
+    if (*y1 > H) *y1 = H;
+    return *y1 > *y0;
+}
+
+static void mb_wide_clear(int base_x, int y, int h, uint16_t color) {
+    const int surf = wide_surface(base_x, 1);
+    int y0, y1;
+    if (surf < 0 || !wide_surface_rows(y, h, &y0, &y1)) return;
+    wide_fill(surf, 0, y0, s_wide_w * s_scale, y1 - y0, color);
+}
+
+static void mb_wide_clear_margins(int base_x, int y, int h, uint16_t color, int sides) {
+    const int surf = wide_surface(base_x, 1);
+    const int W = s_wide_w * s_scale, margin = s_wide_off * s_scale;
+    int y0, y1;
+    if (surf < 0 || margin <= 0 || margin * 2 >= W || !wide_surface_rows(y, h, &y0, &y1)) return;
+    if (sides & 1) wide_fill(surf, 0, y0, margin, y1 - y0, color);
+    if (sides & 2) wide_fill(surf, W - margin, y0, margin, y1 - y0, color);
+}
+
+static void mb_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x, int dst_y,
+                                  int w, int h, int r, int g, int b, int raw, int semi) {
+    if (s_wide_cur < 0 || w <= 0 || h <= 0) return;
+    const int src = wide_surface(src_base, 0);
+    if (src < 0 || src == s_wide_cur) return;
+    const int S = s_scale, W = s_wide_w;
+    const int dl = dst_x + wide_dx();
+    const int sl = src_x - src_base + s_wide_off + s_view_shift;
+    int x0 = dl * S, x1 = (dl + w) * S, y0 = dst_y * S, y1 = (dst_y + h) * S;
+    int ry0, ry1;
+    if (!wide_rows(&ry0, &ry1)) return;
+    if (x0 < s_view_pad_left * S) x0 = s_view_pad_left * S;
+    if (x1 > (W - s_view_pad_right) * S) x1 = (W - s_view_pad_right) * S;
+    if (y0 < ry0 * S) y0 = ry0 * S;
+    if (y1 > (ry1 + 1) * S) y1 = (ry1 + 1) * S;
+    if (x1 <= x0 || y1 <= y0) return;
+    MetalOp op = {0};
+    op.x = x0;
+    op.y = y0;
+    op.w = x1 - x0;
+    op.h = y1 - y0;
+    op.sx = x0 + (sl - dl) * S;
+    op.sy = y0 + (src_y - dst_y) * S;
+    op.color = (uint32_t)(r & 255) | ((uint32_t)(g & 255) << 8) | ((uint32_t)(b & 255) << 16);
+    op.flags = (raw ? 1u : 0u) | (semi >= 0 ? (uint32_t)((semi & 3) + 1) << 4 : 0u);
+    id<MTLComputeCommandEncoder> e = compute();
+    [e setTexture:s_wide_tex[s_wide_cur] atIndex:0];
+    [e setTexture:s_wide_tex[src] atIndex:1];
+    dispatch_on(e, s_wide_feedback, &op, (NSUInteger)op.w, (NSUInteger)op.h);
+}
+
+static int mb_render_wide_display(uint32_t *out, int pitch, int base_x, int disp_y, int disp_h) {
+    const int surf = wide_surface(base_x, 0);
+    if (surf < 0) return 0;
+    wide_blit_center(surf);
+    return export_rect(s_wide_tex[surf], out, pitch, 0, disp_y, s_wide_w, disp_h);
+}
+
+static int mb_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh, int base_x) {
+    const int surf = wide_surface(base_x, 0);
+    const int W = s_wide_w * s_scale, H = VRAM_H * s_scale;
+    if (surf < 0 || (long long)W * H > cap_pixels) return 0;
+    wide_blit_center(surf);
+    *ow = W;
+    *oh = H;
+    return export_rect(s_wide_tex[surf], out, W * 4, 0, 0, s_wide_w, VRAM_H);
+}
+
 static void mb_vram_write(int x, int y, uint16_t pixel) {
-    ensure_cpu();
+    ensure_cpu(MetalFinishWritePixel);
     sw_vram_write(x, y, pixel);
     queue_upload(x, y, 1, 1, &pixel);
 }
 
 static uint16_t mb_vram_read(int x, int y) {
-    ensure_cpu();
+    ensure_cpu(MetalFinishReadPixel);
     return sw_vram_read(x, y);
 }
 
 static void mb_vram_transfer_in(int x, int y, int w, int h, const uint16_t *data) {
     if (!data || w <= 0 || h <= 0) return;
-    /* Rows the GPU wrote but the mirror lacks must land before the
-     * transfer's rows overwrite part of them. */
-    if (s_cpu_stale) ensure_cpu();
+    /* The native-resolution scanout consumes the CPU mirror directly. */
+    if (s_scale == 1 && s_cpu_stale) ensure_cpu(MetalFinishWriteTransfer);
+    /* The caller has already resolved any guest mask checks. The upload
+     * writes both GPU copies in order after earlier draws. Leave stale
+     * CPU rows marked until a read needs the completed GPU result. */
     sw_vram_transfer_in(x, y, w, h, data);
     queue_upload(x, y, w, h, data);
+    s_upload_after_draws |= s_cpu_stale;
 }
 
 static void mb_vram_transfer_out(int x, int y, int w, int h, uint16_t *data) {
-    ensure_cpu();
+    ensure_cpu(MetalFinishReadTransfer);
     sw_vram_transfer_out(x, y, w, h, data);
 }
 
@@ -1543,6 +2078,8 @@ static void mb_get_draw_area(int *x1, int *y1, int *x2, int *y2) {
     *x1 = s_clip[0]; *y1 = s_clip[1]; *x2 = s_clip[2]; *y2 = s_clip[3];
 }
 static void mb_set_draw_offset(int x, int y) { sw_set_draw_offset(x, y); }
+
+static void mb_vram_upload_open(int open) { s_upload_open = open; }
 
 static void mb_display_mode_changed(void) {}
 
@@ -1578,10 +2115,20 @@ static const GpuRenderBackend k_metal = {
     .vram_read = mb_vram_read,
     .vram_transfer_in = mb_vram_transfer_in,
     .vram_transfer_out = mb_vram_transfer_out,
+    .vram_upload_open = mb_vram_upload_open,
     .set_draw_area = mb_set_draw_area,
     .get_draw_area = mb_get_draw_area,
     .set_draw_offset = mb_set_draw_offset,
     .display_mode_changed = mb_display_mode_changed,
+    .wide_configure = mb_wide_configure,
+    .wide_set_view = mb_wide_set_view,
+    .wide_set_target = mb_wide_set_target,
+    .wide_disable_target = mb_wide_disable_target,
+    .wide_clear = mb_wide_clear,
+    .wide_clear_margins = mb_wide_clear_margins,
+    .wide_feedback_rect = mb_wide_feedback_rect,
+    .render_wide_display = mb_render_wide_display,
+    .wide_dump_full = mb_wide_dump_full,
 };
 
 const GpuRenderBackend *metal_backend_get(void) {

@@ -548,7 +548,7 @@ static int           sdl_direct_next = 0;
 
 /* The window pixels the present's dst rect covers (letterbox logical
  * presentation of g_logical_w x 480*S), as the SDL branch below lays it out. */
-static void direct_output_size(bool pin_43, uint32_t present_h, int *out_w, int *out_h);
+static void direct_output_size(bool pin_43, int *out_w, int *out_h);
 
 static void destroy_sdl_present_textures(void) {
     for (SDL_Texture*& t : sdl_direct_tex) {
@@ -1886,6 +1886,8 @@ static void reset_mod_owned_presentation(void) {
     gpu_ws_set_native_scene_predicate(nullptr);
     /* Projection recovery and its clipping belong to this session's mod. */
     psx_mod_set_native_wide_projection_correction(0);
+    psx_mod_clear_native_wide_full_height_areas();
+    psx_mod_set_native_wide_y_cull_sites(nullptr, nullptr, 0);
     psx_mod_set_retained_scene_predicate(nullptr);
     psx_mod_set_adaptive_backdrop_preload(0);
     (void)psx_mod_set_draw_distance_clamp(0);
@@ -2662,7 +2664,7 @@ static int ensure_sdl_present_texture(int min_width, int min_height) {
     return 0;
 }
 
-static void direct_output_size(bool pin_43, uint32_t present_h, int *out_w, int *out_h) {
+static void direct_output_size(bool pin_43, int *out_w, int *out_h) {
     *out_w = *out_h = 0;
     int ow = 0, oh = 0;
     if (!sdl_renderer || !SDL_GetRenderOutputSize(sdl_renderer, &ow, &oh) ||
@@ -2671,13 +2673,8 @@ static void direct_output_size(bool pin_43, uint32_t present_h, int *out_w, int 
     const int lh = 480 * g_video_scale;
     const double k = std::min((double)ow / (double)g_logical_w, (double)oh / (double)lh);
     const int dst_w = pin_43 ? 640 * g_video_scale : g_logical_w;
-    int dst_h = lh;
-    if (pin_43 && present_h > 0 && present_h < 240) {
-        dst_h = (dst_h * (int)present_h) / 240;
-        if (dst_h < 1) dst_h = 1;
-    }
     *out_w = (int)std::lround(dst_w * k);
-    *out_h = (int)std::lround(dst_h * k);
+    *out_h = (int)std::lround(lh * k);
 }
 
 /* Create SDL_Renderer + streaming texture for software present. Used when
@@ -9966,8 +9963,9 @@ struct PsxMetalTimingScope {
     PsxMetalTimingScope(PsxMetalTimingStream *s, const char *name)
         : stream(s), begin(psx_metal_timing_begin(s, name)) {}
     ~PsxMetalTimingScope() {
-        psx_metal_timing_record(stream, begin, psx_metal_timing_now(), tag,
-                                s_frame_count);
+        if (begin)
+            psx_metal_timing_record(stream, begin, psx_metal_timing_now(), tag,
+                                    s_frame_count);
     }
 };
 #define PSX_METAL_TIMING_SCOPE(var, name) \
@@ -10607,6 +10605,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     if (!psx_netplay_active() && !psx_selfcheck_resim_active()) {
         uint64_t perf_start = runtime_perf_section_begin();
         if (!manual_turbo_active && !turbo_load_paced && present_should_wall_pace()) {
+#ifdef PSX_METAL_RENDERER
+            if (gr_backend() == GR_BACKEND_METAL && sdl_texture_direct &&
+                !gpu_display_is_depth24())
+                metal_renderer_submit_uploads();
+#endif
+            PSX_METAL_TIMING_SCOPE(pacer_timing, "offline-pacer");
             const uint64_t dyn_t0 = SDL_GetPerformanceCounter();
             frame_pacer_wait(&s_frame_pacer, g_frame_period_ms);
             const uint64_t waited = SDL_GetPerformanceCounter() - dyn_t0;
@@ -10725,6 +10729,12 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         depth24_frame = di.depth24 != 0;
         depth24_cutover_tick(depth24_frame ? 1 : 0);
         if (di.disabled || di.width == 0 || di.height == 0) {
+            PSX_METAL_TIMING_SCOPE(blank_timing, "present-blank");
+            // Bit 0: GP1 display disabled. Bit 1: valid dimensions.
+            // Bit 2: this vblank submits a blank frame rather than holding it.
+            blank_timing.tag = (di.disabled ? 1u : 0u) |
+                (di.width && di.height ? 2u : 0u) |
+                (!s_disabled_frame_presented || s_force_present_after_load ? 4u : 0u);
             present_ring_commit(PRES_PATH_BLANK, (uint16_t)di.width,
                                 (uint16_t)di.height, 0);
 #ifndef PSX_SDL_NO_RENDER
@@ -10959,12 +10969,35 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
             int base_x = local_viewport_wide
                 ? gpu_ws_netplay_local_viewport_base_x()
                 : (int)di.display_x;
+            int n = 0;
+#ifdef PSX_METAL_RENDERER
+            /* Metal: the GPU writes the wide surface into the window's present
+             * texture, as the canonical direct present does. */
+            if (gr_backend() == GR_BACKEND_METAL && sdl_texture_direct &&
+                !netplay_cpu_auth_gpu()) {
+                int out_w = 0, out_h = 0;
+                direct_output_size(false, &out_w, &out_h);
+                if (ensure_sdl_present_texture(std::max(sw, out_w),
+                                               std::max((int)h * s, out_h) + 1) == 0 &&
+                    sdl_texture_direct &&
+                    metal_renderer_present_wide_direct(sdl_direct_next, base_x,
+                                                       (int)di.display_y, (int)h,
+                                                       out_w, out_h, g_video_post_aa,
+                                                       g_video_aa, &direct_w, &direct_h)) {
+                    direct_present = true;
+                    sdl_texture = sdl_direct_tex[sdl_direct_next];
+                    sdl_direct_next ^= 1;
+                    n = 1;
+                }
+            }
+#endif
             /* The staging buffer is sized for at most SW_MAX_INTERNAL_SCALE;
              * a GL wide surface at a higher scale falls back to canonical. */
-            int n = ((size_t)sw * (size_t)h * (size_t)s <= sdl_pixel_buf_capacity)
-                ? gr_render_wide_display(sdl_pixel_buf, (int)(sw * sizeof(uint32_t)),
-                                         base_x, (int)di.display_y, (int)h)
-                : 0;
+            if (!n)
+                n = ((size_t)sw * (size_t)h * (size_t)s <= sdl_pixel_buf_capacity)
+                    ? gr_render_wide_display(sdl_pixel_buf, (int)(sw * sizeof(uint32_t)),
+                                             base_x, (int)di.display_y, (int)h)
+                    : 0;
             if (n > 0) {
                 active_scale = s;
             } else {
@@ -10990,7 +11023,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                 !game_view && !g_gl_active && !netplay_cpu_auth_gpu() &&
                 (active_scale > 1 || g_video_post_aa != GL_POST_AA_OFF);
             if (metal_present) {
-                direct_output_size(pin_43, present_h, &out_w, &out_h);
+                direct_output_size(pin_43, &out_w, &out_h);
                 if (g_video_post_aa != GL_POST_AA_OFF && out_w > 0 && out_h > 0 &&
                     ensure_sdl_present_texture(out_w, out_h + 1) != 0) {
                     out_w = out_h = 0;
@@ -11012,6 +11045,9 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                                         (int)di.display_x, (int)di.display_y,
                                         (int)present_w, (int)h);
             } else if (di.depth24) {
+#ifdef PSX_METAL_RENDERER
+                if (gr_backend() == GR_BACKEND_METAL) metal_renderer_sync_cpu_scanout();
+#endif
                 /* Batch per-scanline (see gpu_depth24_present_row) — the
                  * per-pixel call chain was the dominant FMV present cost
                  * (3x the VRAM touches of the 16-bit path below). */
@@ -11183,8 +11219,10 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
     int dst_w = pin_43 ? 640 * tex_scale : g_logical_w;
     int dst_h = 480 * tex_scale;
     SDL_Rect dst = { (g_logical_w - dst_w) / 2, 0, dst_w, dst_h };
-    /* Match GL: short display bands letterbox inside the 4:3 rect. */
-    if (pin_43 && present_h > 0 && present_h < 240) {
+    /* Metal gameplay fills its aspect rect like the GL VRAM path, including
+     * 224-line modes. Keep the existing short-band fit for movies and software. */
+    const bool fit_short_band = depth24_frame || gr_backend() != GR_BACKEND_METAL;
+    if (fit_short_band && pin_43 && present_h > 0 && present_h < 240) {
         int content_h = (dst_h * (int)present_h) / 240;
         if (content_h < 1) content_h = 1;
         dst.y = (dst_h - content_h) / 2;
@@ -12134,6 +12172,29 @@ extern "C" int psx_dynres_status_json(char *out, int cap) {
 
 
 static void sdl_vblank_present(void) {
+#ifdef __APPLE__
+    static PsxMetalTimingStream guest_interval_stream;
+    static uint64_t previous_exit = 0;
+    static uint64_t previous_cpu = 0;
+    const uint64_t entry = psx_metal_timing_begin(&guest_interval_stream, "guest-between-vblanks");
+    struct GuestInterval {
+        uint64_t entry;
+        uint64_t &exit;
+        uint64_t &cpu;
+        ~GuestInterval() {
+            if (entry) {
+                cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+                exit = psx_metal_timing_now();
+            }
+        }
+    } guest_interval{entry, previous_exit, previous_cpu};
+    if (entry && previous_exit) {
+        const uint64_t cpu = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID);
+        psx_metal_timing_record(&guest_interval_stream, previous_exit, entry,
+                                cpu - previous_cpu, s_frame_count);
+    }
+#endif
+    PSX_METAL_TIMING_SCOPE(vblank_timing, "vblank");
     sync_guest_cadence_to_video_standard();
     NetplayVblankEpilogue ep = sdl_vblank_present_body();
     render_thread_vblank();
@@ -12158,8 +12219,10 @@ static void sdl_vblank_present(void) {
         return;
     }
     uint64_t perf_start = runtime_perf_section_begin();
-    if (present_should_wall_pace())
+    if (present_should_wall_pace()) {
+        PSX_METAL_TIMING_SCOPE(pacer_timing, "vblank-pacer");
         frame_pacer_wait(&s_frame_pacer, g_frame_period_ms);
+    }
     runtime_perf_section_end(perf_start, &g_runtime_perf.pacer_ticks);
     latency_ring_mark(LAT_PACED);
 }

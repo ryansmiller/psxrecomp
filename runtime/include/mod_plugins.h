@@ -401,11 +401,31 @@ void psx_mod_set_widescreen_view_anchor(int enabled, int32_t shift);
  * camera-plane clipping in native-wide gameplay. Requires exact packet-address/
  * word provenance and depth; never changes guest SXY or the 4:3 path. */
 void psx_mod_set_native_wide_projection_correction(int enabled);
+/* Native-wide full-height viewport (render-only). Registers a 3D viewport
+ * draw area (x0,y0)-(x1,y1), inclusive VRAM coordinates, that is shorter than
+ * the display buffer rows [band_y0, band_y1] it belongs to. In native-wide
+ * output, primitives drawn under exactly that draw area fill the whole band,
+ * and an opaque rect clearing another draw area of the band (a HUD below the
+ * viewport) is kept out of the wide image so the 3D stays behind the HUD.
+ * Canonical VRAM, guest state and every 4:3 output are unchanged. Returns 0
+ * for an invalid area or when 4 areas are registered. */
+int psx_mod_add_native_wide_full_height_area(int x0, int y0, int x1, int y1,
+                                             int band_y0, int band_y1);
+void psx_mod_clear_native_wide_full_height_areas(void);
 /* Deprecated compatibility entry point; enabled is ignored. Camera/view-plane
  * clipping is automatic with projection correction above. The GL path requires
  * signed projection through exact PGXP word transport; 4:3, software and
  * untracked UI stay on their existing paths. No guest GTE/gameplay changes. */
 void psx_mod_set_native_wide_near_clip(int enabled);
+/* Vertical trivial-reject sites of a renderer whose 3D viewport is extended by
+ * psx_mod_add_native_wide_full_height_area: `lui rt, H` (bottom edge as
+ * H << 16) and `bltz`/`bgez` on a register holding screen Y in its high half
+ * (above the top edge / keep). Each address is bound to its full instruction
+ * word. While a band is live the edges move out by the rows it adds above and
+ * below the viewport; otherwise the instructions are architectural. Applied by
+ * the dirty-RAM interpreter only. Empty registration disables the sites. */
+void psx_mod_set_native_wide_y_cull_sites(const uint32_t *addresses,
+                                          const uint32_t *expected, int count);
 /* Bind render-only NCLIP branch consumers to full instruction words. These
  * recover winding only when valid horizontal projections saturated; guest
  * MAC0 and flags remain architectural. Empty registration disables the sites. */

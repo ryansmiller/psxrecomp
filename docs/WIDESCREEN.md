@@ -1,5 +1,41 @@
 # Widescreen support (`feat/widescreen`)
 
+## Native-wide full-height viewports (2026-11-29)
+
+Some titles draw their 3D viewport into a draw area shorter than the display
+buffer and a HUD below it (FF7 battle: 3D in rows 8..165 of each 240-row
+buffer, HUD in rows 166..239). In native-wide output a trusted title plugin can
+register that viewport with
+`psx_mod_add_native_wide_full_height_area(x0, y0, x1, y1, band_y0, band_y1)`
+(cleared by `psx_mod_clear_native_wide_full_height_areas()` and on mod session
+reset). It is render-only: canonical VRAM, guest state and every 4:3 output
+are unchanged, and nothing applies unless native-wide is active.
+
+- Primitives drawn under exactly the registered draw area mirror into the whole
+  band (`gpu_ws_full_height_rows`, used by the Metal `wide_rows`, OpenGL
+  `wide_band_rows`/window replay and software `rt_wide` row clips; gpu.c's
+  host bbox rejects use the same rows). It is a pure function of the draw
+  area, so the GL render thread evaluates it with its replayed area.
+- The viewport's clear FILL clears the whole band of the wide surface.
+- While a band is live (its viewport set within 120 frames),
+  `gpu_ws_background_requires_full_composite()` is true: the centre is
+  composited from mirrors in submission order instead of copied from the
+  canonical frame, so the HUD draws over the 3D extension.
+- An opaque flat rect (GP0 0x60-0x63) covering a draw area that lies in a live
+  band but outside its viewport is the HUD background clear; it draws
+  canonically but is not mirrored, so the 3D stays behind the HUD.
+- A FILL overlapping a live band that is not its viewport clear (another scene
+  clearing that buffer), 120 frames without the viewport, or native-wide
+  turning off ends the band and clears its rows outside the viewport.
+
+The guest still culls what it considers off-screen. FF7's battle helpers
+(`func_800D32B4`, `func_800D3354`, `func_800D8304`, `func_800D83A4`; their
+`lui v1,0xA6` bottom bounds at 0x800D330C, 0x800D33C0, 0x800D835C and
+0x800D8410) drop a triangle or quad whose vertices are
+all at or below row 166, so below the viewport only primitives that cross row
+166 reach the extension. Filling the rest needs those Y bounds widened
+render-side like the `screen_x_sites` X bounds (recompiler + overlay regen).
+
 ## Finite 2D backdrop falls back to 4:3 (2026-10-07)
 
 Pre-rendered 2D scenes draw their background as a few large textured
@@ -300,13 +336,14 @@ are non-empty, so titles that do not use them keep their caches.
 
 `screen_x_sites` is the explicit form of the `auto_screen_x` compare, for a
 title whose width is not in `screen_w_imms` or whose function has no paired
-height compare. It takes five instructions:
+height compare. It takes six instructions:
 
 | Instruction at the site | While widened |
 |---|---|
 | `sltiu rt, SX, W` | `rt = -m <= SX < W + m` |
 | `lui rt, W` (a screen edge kept as `W << 16`) | `rt = (W + m) << 16`; a negative `W` moves left instead |
 | `bltz x, outside` where `x` is `SX << 16` | taken while `SX < -m` |
+| `bgez x, keep` where `x` is `SX << 16` | taken while `SX >= -m` (the keep paired with that `bltz` in a left-edge chain) |
 | `slti rt, x, 0` where `x` is `SX << 16` | `rt = SX < -m` (the `bltz` test as a flag) |
 | `sltu rd, SX, W` with `W` in a register | `rd = -4m <= (int16)SX < W` |
 
@@ -345,7 +382,7 @@ screen_x_sites = [
 `screen_x_sites` is applied when code is generated (native code and overlay
 shards) and, at runtime, by the dirty-RAM interpreter: code that runs from
 RAM through the interpreter (including under `PSX_FORCE_INTERP=1`) widens the
-same five instruction forms at the listed addresses, with the same helpers and
+same six instruction forms at the listed addresses, with the same helpers and
 the same identity at 4:3. A listed `bltz` follows the precedence `bltz_sites`,
 then `screen_x_sites`, then the `auto_screen_x` classifier. In the main EXE
 a listed address holding another non-branch instruction is a hard build error;
@@ -396,6 +433,12 @@ dirty-RAM interpreter use the same helper and the same whole-fold check.
 Changing a site changes the overlay-cache identity; regenerate after a change.
 Wild 9 (SLUS-00425) is the first user: its triangle and quad rejects use this
 shape, and its shifted-X lower edge is the `slti` form of `screen_x_sites`.
+
+Final Fantasy VII's battle renderer (SCUS-94163, `func_800D32B4` in the
+BATTLE overlay) rejects a triangle when every vertex is left of 0 or right
+of 320. It tests `SX << 16` with `bltz` on the first vertex and `bgez` keeps
+on the other two, against a `lui 0x140` edge; its four sites use the `bltz`,
+`lui` and `bgez` forms above.
 
 ---
 

@@ -281,6 +281,9 @@ uint32_t psx_ws_cull_lui_hi(uint32_t imm) {
 int psx_ws_cull_bltz_hi(uint32_t v) {
     return psx_ws_cull_bltz_hi_value(v, psx_ws_x_margin());
 }
+int psx_ws_cull_bgez_hi(uint32_t v) {
+    return psx_ws_cull_bgez_hi_value(v, psx_ws_x_margin());
+}
 int psx_ws_cull_vxrange(uint32_t x, uint32_t imm) {
     int32_t margin = psx_ws_x_margin();
     uint32_t bound = (uint32_t)(int32_t)(int16_t)(uint16_t)imm;
