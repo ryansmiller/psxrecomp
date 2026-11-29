@@ -459,7 +459,7 @@ static NSString *const k_source =
     "    float a = clamp((l.x + l.y - 1.5) / w + 0.5, 0.0, 1.0);\n"
     "    return mix(col5(E), col5(px), a);\n"
     "}\n"
-    /* Flags: 1 textured, 2 raw texture, 4..8 depth, 16 dithered, 32..128
+    /* Flags: 1 textured, 2 skip modulation, 4..8 depth, 16 dithered, 32..128
      * semi mode + 1 (0 = opaque), 256 set mask, 512 check mask, 4096 perspective UVs. */
     "fragment float4 draw_fs(VOut in [[stage_in]], float4 dst [[color(0)]],\n"
     "                        const device ushort *raw [[buffer(0)]], constant U &u [[buffer(1)]]) {\n"
@@ -1133,7 +1133,7 @@ typedef struct {
 _Static_assert(sizeof(MetalU) == 36, "Metal draw uniforms");
 
 enum {
-    VF_TEXTURED = 1u, VF_RAW = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
+    VF_TEXTURED = 1u, VF_SKIP_MODULATION = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
     VF_PERSPECTIVE = 4096u, VF_PERSPECTIVE_COLOUR = 8192u
 };
 
@@ -1658,7 +1658,8 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
         ? 0u : (uint32_t)s_tex_filter;
     uint32_t f = prim_flags(semi, dither && !raw) | VF_TEXTURED | ((uint32_t)depth << 2) |
                  (filter << 10);
-    if (raw) f |= VF_RAW;
+    if (raw || ((f & VF_DITHER) && gr_texture_modulation_is_neutral(col)))
+        f |= VF_SKIP_MODULATION;
     if (perspective) f |= VF_PERSPECTIVE;
     MetalVtx v[3] = {0};
     int b[4];
