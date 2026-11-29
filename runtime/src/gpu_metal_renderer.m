@@ -319,14 +319,17 @@ static NSString *const k_source =
      * texel (the source is a framebuffer image). A source position outside
      * the source rect takes its nearest edge pixel, so destination corners a
      * rotated map leaves uncovered smear the edge instead of keeping stale
-     * pixels. */
+     * pixels. Use the same nested fused operations as the OpenGL shader:
+     * flooring a coordinate rounded on the other side of an integer picks
+     * a different texel, and the next frame feeds that difference back. */
     "struct RsOp { float a, b, c, d, e, f; int x, y, w, h, sx0, sy0, sx1, sy1; uint color, flags; };\n"
     "kernel void wide_resample(texture2d<float, access::read_write> t [[texture(0)]],\n"
     "                          constant RsOp &o [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
     "    if (g.x >= uint(o.w) || g.y >= uint(o.h)) return;\n"
     "    uint2 d = uint2(uint(o.x) + g.x, uint(o.y) + g.y);\n"
     "    float px = float(d.x) + 0.5, py = float(d.y) + 0.5;\n"
-    "    int sx = int(floor(o.a * px + o.b * py + o.c)), sy = int(floor(o.d * px + o.e * py + o.f));\n"
+    "    int sx = int(floor(fma(o.a, px, fma(o.b, py, o.c))));\n"
+    "    int sy = int(floor(fma(o.d, px, fma(o.e, py, o.f))));\n"
     "    sx = clamp(sx, o.sx0, o.sx1 - 1);\n"
     "    sy = clamp(sy, o.sy0, o.sy1 - 1);\n"
     "    float3 rgb = t.read(uint2(uint(sx), uint(sy))).rgb;\n"

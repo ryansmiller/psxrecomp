@@ -7464,8 +7464,7 @@ static void glb_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x
  * the feedback copy, with no transparent texel (the source is a framebuffer
  * image); a source position outside the source rect takes its nearest edge
  * pixel. */
-static const char *RS_FS =
-    "#version 330\n"
+static const char RS_FS[] =
     "out vec4 frag;\n"
     "uniform sampler2D u_src;   /* copy of the source rect */\n"
     "uniform vec3 u_mu;         /* surface px: u = dot(u_mu, (x, y, 1)) */\n"
@@ -7476,7 +7475,13 @@ static const char *RS_FS =
     "uniform int u_accurate;\n"
     "void main(){\n"
     "  vec3 p = vec3(gl_FragCoord.xy, 1.0);\n"
-    "  ivec2 s = ivec2(floor(vec2(dot(u_mu, p), dot(u_mv, p))));\n"
+    "#if __VERSION__ >= 400\n"
+    "  vec2 xy = fma(vec2(u_mu.x, u_mv.x), vec2(p.x),\n"
+    "                fma(vec2(u_mu.y, u_mv.y), vec2(p.y), vec2(u_mu.z, u_mv.z)));\n"
+    "#else\n"
+    "  vec2 xy = vec2(dot(u_mu, p), dot(u_mv, p));\n"
+    "#endif\n"
+    "  ivec2 s = ivec2(floor(xy));\n"
     "  s = clamp(s, u_srect.xy, u_srect.zw - 1);\n"
     "  vec4 c = texelFetch(u_src, s - u_srect.xy, 0);\n"
     "  vec3 k = floor(floor(c.rgb * 255.0 + 0.5) / 8.0);\n"
@@ -7491,7 +7496,14 @@ static GLint  s_rs_uRect, s_rs_uSize, s_rs_uSrc, s_rs_uMu, s_rs_uMv, s_rs_uSrect
 
 static int rs_prog_ready(void) {
     if (s_rs_prog) return 1;
-    s_rs_prog = build_program(FB_VS, RS_FS);
+    /* Match Metal's fused order before flooring at texel boundaries. Keep
+     * the original fragment shader math available on OpenGL 3.3 contexts. */
+    const char *version = (const char *)glGetString(GL_VERSION);
+    int major = 0;
+    if (version) (void)sscanf(version, "%d", &major);
+    char fragment[sizeof RS_FS + sizeof "#version 400\n"];
+    snprintf(fragment, sizeof fragment, "#version %d\n%s", major >= 4 ? 400 : 330, RS_FS);
+    s_rs_prog = build_program(FB_VS, fragment);
     if (!s_rs_prog) return 0;
     s_rs_uRect     = p_glGetUniformLocation(s_rs_prog, "u_rect");
     s_rs_uSize     = p_glGetUniformLocation(s_rs_prog, "u_size");
