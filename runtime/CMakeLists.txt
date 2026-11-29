@@ -2860,6 +2860,9 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         add_executable(gr_replay tests/replay_gr_recording.c src/gpu_sw_renderer.c)
         target_include_directories(gr_replay PRIVATE include)
         psxrecomp_enable_metal_rasterizer(gr_replay)
+        foreach(target metal_rasterizer_test metal_renderer_vram_test metal_parity_replay gr_replay)
+            target_sources(${target} PRIVATE tests/metal_renderer_fixture_stubs.c)
+        endforeach()
         # Match the runtime's float semantics, or replays of recorded games
         # round Gouraud and texture interpolation differently.
         target_compile_options(gr_replay PRIVATE $<$<COMPILE_LANGUAGE:C>:-ffp-contract=off>)
