@@ -47,6 +47,32 @@ int main(void) {
         assert(!ws_view_enabled() && psx_ws_x_margin() == extra + ws_cull_guard_pixels);
     }
     configure_native_wide_16_9();
+    {
+        /* Manual room view (FF7 field): camera and bounds are the native
+         * view's left edge. A left-edge camera shifts the mirror toward the
+         * interior, a room narrower than the wide frame pads and clips both
+         * sides, and the view stays fresh for hold_frames vblanks. */
+        const int extra = gpu_ws_configured_x_reveal();
+        gpu_ws_set_manual_view_room(1, -170, -180, -64, 6);
+        WsViewAnchor v = ws_view_current();
+        assert(v.left == 10 && v.right == 2 * extra - 10);
+        assert(v.shift == 10 - extra && v.pad_left == 0 && v.pad_right == 0);
+        assert(fixture_wide_view.enabled && fixture_wide_view.shift == v.shift);
+        gpu_ws_set_manual_view_room(1, -170, -180, -160, 6);
+        v = ws_view_current();
+        assert(v.left == 10 && v.right == 10 && v.shift == 0);
+        assert(v.pad_left + v.pad_right == 2 * extra - 20);
+        assert(fixture_wide_view.left == v.pad_left);
+        gpu_ws_set_manual_view_room(1, -170, -170, -170, 6);
+        v = ws_view_current();
+        assert(v.left == 0 && v.right == 0 && v.pad_left + v.pad_right == 2 * extra);
+        s_frame_count += 6;
+        assert(ws_view_current().pad_left == v.pad_left);
+        s_frame_count += 1;
+        assert(ws_view_current().pad_left == 0 && ws_view_current().shift == 0);
+        gpu_ws_set_manual_view_room(0, 0, 0, 0, 0);
+        assert(!fixture_wide_view.enabled && !ws_view_enabled());
+    }
     const uint32_t lower_sites[] = {0x80029fd0u};
     assert(!psx_ws_is_cull_bias_lower_site(lower_sites[0]));
     gpu_ws_set_bias_lower_cull_sites(lower_sites, 1);

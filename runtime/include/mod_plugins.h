@@ -396,6 +396,14 @@ int32_t psx_mod_widescreen_view_x_margin(void);
  * Call after native camera update every frame; disable outside qualified scenes.
  * No guest camera, projection or packet coordinates are changed. */
 void psx_mod_set_widescreen_view_anchor(int enabled, int32_t shift);
+/* Room-aware form: camera is the guest view's left edge in the title's room
+ * units, room_min..room_max the range that edge may take (the room's right edge
+ * is room_max + native display width). The native-wide mirror shifts toward
+ * the room interior and rooms narrower than the wide frame are centred with
+ * cleared, clipped side bands. Presentation only; stays in force for
+ * hold_frames vblanks (>= 1) unless refreshed; enabled = 0 clears it. */
+void psx_mod_set_widescreen_view_room(int enabled, int32_t camera, int32_t room_min,
+                                      int32_t room_max, int32_t hold_frames);
 
 /* Enable render-only recovery of saturated horizontal GTE projections and
  * camera-plane clipping in native-wide gameplay. Requires exact packet-address/

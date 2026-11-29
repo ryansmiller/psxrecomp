@@ -105,10 +105,16 @@ static void test_packets(void) {
     }
     assert(!ws_reveal_edge_packet_ok(ft4, 8));
     /* Other primitives: triangles, Gouraud, sprites, lines. */
-    const uint32_t ops[] = {0x20, 0x24, 0x30, 0x38, 0x3C, 0x40, 0x60, 0x64};
+    const uint32_t ops[] = {0x20, 0x24, 0x30, 0x38, 0x3C, 0x40, 0x64, 0x68};
     for (unsigned i = 0; i < sizeof ops / sizeof ops[0]; i++) {
         uint32_t w[12] = {ops[i] << 24};
         for (uint32_t n = 1; n <= 12; n++) assert(!ws_reveal_edge_packet_ok(w, n));
+    }
+    /* A variable-size TILE is admitted only as its 3-word packet. */
+    {
+        uint32_t w[12] = {0x60u << 24};
+        for (uint32_t n = 1; n <= 12; n++)
+            assert(ws_reveal_edge_packet_ok(w, n) == (n == 3u));
     }
     assert(!ws_reveal_edge_packet_ok(NULL, 5));
 }
@@ -143,7 +149,38 @@ static void test_tag_storage(void) {
     }
 }
 
+/* FF7's field fade: two 160x224 TILEs at x 0 and 160. Each grows only its
+ * tagged outer edge, by asymmetric margins when a view anchor shifts. */
+static void test_tile_grow(void) {
+    uint32_t tile[3] = {0x62404040u, 0x00000000u, 0x00E000A0u};
+    assert(ws_reveal_edge_packet_ok(tile, 3));
+    assert(!ws_reveal_edge_packet_ok(tile, 5));
+    int32_t x = 0; int w = 160;
+    assert(ws_reveal_edge_grow_rect(&x, 0, &w, 224, 320, 240, 53, 53,
+                                    WS_REVEAL_EDGE_LEFT));
+    assert(x == -53 && w == 213);
+    x = 160; w = 160;
+    assert(ws_reveal_edge_grow_rect(&x, 0, &w, 224, 320, 240, 10, 96,
+                                    WS_REVEAL_EDGE_RIGHT));
+    assert(x == 160 && w == 256);
+    /* Wrong side, interior edges, zero margin and full-frame rects stay. */
+    x = 160; w = 160;
+    assert(!ws_reveal_edge_grow_rect(&x, 0, &w, 224, 320, 240, 53, 53,
+                                     WS_REVEAL_EDGE_LEFT));
+    x = 8; w = 100;
+    assert(!ws_reveal_edge_grow_rect(&x, 0, &w, 224, 320, 240, 53, 53,
+                                     WS_REVEAL_EDGE_BOTH));
+    x = 0; w = 160;
+    assert(!ws_reveal_edge_grow_rect(&x, 0, &w, 224, 320, 240, 0, 53,
+                                     WS_REVEAL_EDGE_LEFT));
+    x = 0; w = 320;
+    assert(!ws_reveal_edge_grow_rect(&x, 0, &w, 240, 320, 240, 53, 53,
+                                     WS_REVEAL_EDGE_BOTH));
+    assert(x == 0 && w == 320);
+}
+
 int main(void) {
+    test_tile_grow();
     test_geometry();
     test_packets();
     test_tag_storage();

@@ -375,6 +375,57 @@ static void test_auto_ui_prepass_exclusive(int W) {
     gpu_ws_set_auto_ui_squash(0);
 }
 
+/* FF7's field fade: two translucent 160x224 TILEs (GP0 0x62). Tagged, each
+ * grows only its outer edge, once (it is still one draw), including the
+ * extra columns a view-anchor shift exposes on one side. */
+#define FADE_ADDR 0x00010304u
+static void put_tile(uint32_t addr, const uint32_t w[3]) {
+    memcpy(&test_ram[addr / 4u], w, 3 * sizeof(uint32_t));
+}
+static void exec_tile(uint32_t addr, const uint32_t w[3]) {
+    put_tile(addr, w);
+    memcpy(gp0_cmd_buf, w, 3 * sizeof(uint32_t));
+    gp0_cmd_source_addr = addr;
+    gp0_words_needed = 3;
+    flat_count = scaled_count = 0;
+    gp0_exec_mono_rect();
+}
+static void test_fade_tiles(int W, int M) {
+    const uint32_t left[3] = {0x62404040u, pack_vertex(0, 0), 0x00E000A0u};
+    const uint32_t right[3] = {0x62404040u, pack_vertex(W / 2, 0), 0x00E000A0u};
+    reset_gpu_state_for_test();
+    configure_native_wide_16_9();
+    exec_tile(FADE_ADDR, left);                        /* untagged reference */
+    assert(flat_count == 1 && flat_rects[0].x == 0 && flat_rects[0].w == W / 2);
+    gpu_ws_tag_reveal_edge_quad(FADE_ADDR - 4u, WS_REVEAL_EDGE_LEFT);
+    exec_tile(FADE_ADDR, left);
+    assert(flat_count == 1 && flat_rects[0].x == -M && flat_rects[0].w == W / 2 + M);
+    assert(flat_rects[0].semi == 1 && flat_rects[0].h == 224);
+    put_tile(FADE_ADDR, right);   /* the title tags the packet it built */
+    gpu_ws_tag_reveal_edge_quad(FADE_ADDR - 4u, WS_REVEAL_EDGE_RIGHT);
+    exec_tile(FADE_ADDR, right);
+    assert(flat_count == 1 && flat_rects[0].x == W / 2 && flat_rects[0].w == W / 2 + M);
+    /* Changed packet words (the next fade level) drop the stale tag. */
+    uint32_t next[3] = {0x62505050u, right[1], right[2]};
+    exec_tile(FADE_ADDR, next);
+    assert(flat_count == 1 && flat_rects[0].w == W / 2);
+    /* A room view shifted left (camera on the room's left edge) needs fewer
+     * columns on the left and more on the right. */
+    gpu_ws_set_manual_view_room(1, -170, -180, -64, 6);
+    const int shift = ws_view_current().shift;
+    assert(shift < 0);
+    put_tile(FADE_ADDR, next);
+    gpu_ws_tag_reveal_edge_quad(FADE_ADDR - 4u, WS_REVEAL_EDGE_RIGHT);
+    exec_tile(FADE_ADDR, next);
+    assert(flat_count == 1 && flat_rects[0].w == W / 2 + M - shift);
+    gpu_ws_set_manual_view_room(0, 0, 0, 0, 0);
+    /* 4:3 is untouched even when tagged. */
+    reset_gpu_state_for_test();
+    gpu_ws_tag_reveal_edge_quad(FADE_ADDR - 4u, WS_REVEAL_EDGE_LEFT);
+    exec_tile(FADE_ADDR, left);
+    assert(flat_count == 1 && flat_rects[0].x == 0 && flat_rects[0].w == W / 2);
+}
+
 int main(void) {
     reset_gpu_state_for_test();
     configure_native_wide_16_9();
@@ -387,6 +438,7 @@ int main(void) {
     test_reset_and_savestate(W);
     test_render_pass_checkpoint(W);
     test_auto_ui_prepass_exclusive(W);
+    test_fade_tiles(W, M);
     printf("ws_reveal_edge_exec_test: PASS (display %d, reveal %d)\n", W, M);
     return 0;
 }

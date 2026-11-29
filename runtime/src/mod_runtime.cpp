@@ -3910,6 +3910,11 @@ extern "C" int32_t psx_mod_widescreen_view_x_margin(void) {
 extern "C" void psx_mod_set_widescreen_view_anchor(int enabled, int32_t shift) {
     gpu_ws_set_manual_view_anchor(enabled, shift);
 }
+extern "C" void psx_mod_set_widescreen_view_room(int enabled, int32_t camera,
+                                                 int32_t room_min, int32_t room_max,
+                                                 int32_t hold_frames) {
+    gpu_ws_set_manual_view_room(enabled, camera, room_min, room_max, hold_frames);
+}
 
 extern "C" void psx_mod_tag_hud_primitive(uint32_t primitive, int edge) {
     gpu_ws_tag_hud_primitive(primitive, edge);

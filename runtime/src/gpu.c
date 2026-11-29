@@ -690,6 +690,7 @@ static int ws_view_manual;
 static int ws_view_bounds_override, ws_view_bounds_min, ws_view_bounds_max;
 static WsViewAnchor ws_view;
 static uint32_t ws_view_frame = UINT32_MAX;
+static uint32_t ws_view_hold = 1u;
 void gpu_ws_set_view_anchor(uint32_t camera, uint32_t min, uint32_t max, uint32_t active) {
     ws_view_manual = 0;
     ws_view_camera_addr = camera;
@@ -714,6 +715,7 @@ static int ws_view_enabled(void) {
 void gpu_ws_set_manual_view_anchor(int enabled, int shift) {
     int was_manual = ws_view_manual;
     ws_view_manual = enabled != 0;
+    ws_view_hold = 1u;
     if (ws_view_manual) {
         int extra = ws_nw_configured_offset();
         if (shift < -extra) shift = -extra;
@@ -729,9 +731,26 @@ void gpu_ws_set_manual_view_anchor(int enabled, int shift) {
         gr_wide_set_view(0, 0, 0, 0);
     }
 }
+/* Manual room view: the title reports its native view's left edge and the
+ * room's left-edge range each frame; the anchor geometry (shift toward the
+ * room interior, padding and clip for narrow rooms) is the shared helper's.
+ * hold_frames keeps it fresh across a title's multi-vblank frame pacing. */
+void gpu_ws_set_manual_view_room(int enabled, int camera, int room_min, int room_max,
+                                 int hold_frames) {
+    if (!enabled) {
+        ws_view_hold = 1u;
+        gpu_ws_set_manual_view_anchor(0, 0);
+        return;
+    }
+    ws_view_manual = 1;
+    ws_view_hold = hold_frames > 1 ? (uint32_t)hold_frames : 1u;
+    ws_view = ws_view_anchor(ws_nw_configured_offset(), camera, room_min, room_max);
+    ws_view_frame = (uint32_t)s_frame_count;
+    gr_wide_set_view(ws_view_enabled(), ws_view.shift, ws_view.pad_left, ws_view.pad_right);
+}
 static WsViewAnchor ws_view_current(void) {
     WsViewAnchor centered = {ws_nw_offset(), ws_nw_offset(), 0, 0, 0};
-    if (!ws_view_enabled() || (uint32_t)s_frame_count - ws_view_frame > 1u)
+    if (!ws_view_enabled() || (uint32_t)s_frame_count - ws_view_frame > ws_view_hold)
         return centered;
     return ws_view;
 }
@@ -6399,6 +6418,19 @@ static void gp0_exec_mono_rect(void) {
         return;
     }
     ws_expand_fullscreen_rect(&x0, y0, &w, h);
+    /* Title-tagged reveal-edge TILE (e.g. FF7's two half-screen field fade
+     * tiles): grow the tagged outer edge across the visible native-wide band,
+     * including the extra columns a view-anchor shift exposes on one side. */
+    {
+        const int reveal_edges = ws_nw_reveal_edges(3u);
+        if (reveal_edges) {
+            const int margin = (int)draw_area_wide_x_margin();
+            const int shift = ws_view_packet().shift;
+            (void)ws_reveal_edge_grow_rect(&x0, y0, &w, h, (int)ws_disp_w(),
+                                           (int)ws_disp_h(), margin + shift,
+                                           margin - shift, reveal_edges);
+        }
+    }
     /* Same auto_ui squash the textured rect path gets. Without it a flat
      * -coloured HUD mark keeps its 4:3 X while the textured primitives of the
      * same widget move toward their anchor, so at a wide aspect it is left

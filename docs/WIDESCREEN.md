@@ -59,6 +59,26 @@ still wins. Observability: `gpu_state.ws.backdrop` and the last field
 (`bd_veto`) of each `present_ring` event. Tests: `ws_backdrop_extent_test`,
 `ws_backdrop_scene_test`.
 
+## Room-aware manual view anchor and reveal-edge TILEs (2026-11-29)
+
+`psx_mod_set_widescreen_view_room(enabled, camera, room_min, room_max,
+hold_frames)` is the plugin form of the view anchor below for titles whose
+room bounds live behind a pointer: the plugin reads them itself each frame and
+reports the native view's left edge (`camera`) and the range that edge may take
+(`room_min..room_max`; the room's right edge is `room_max` + display width).
+The shared `ws_view_anchor` geometry shifts the wide mirror toward the room
+interior at an edge and pads (clears and clips) both sides of a room narrower
+than the wide frame, so nothing outside the room shows. `hold_frames` keeps the
+view through a title's multi-vblank frame pacing; it re-centres once stale.
+Presentation only: no guest camera, packet or VRAM change, and inert at 4:3.
+
+`psx_mod_tag_reveal_edge_quad` now also admits a variable-size TILE
+(GP0 0x60-0x63). A tagged TILE grows its tagged outer edge in place (one draw,
+one blend) across the visible band, including the extra columns an anchor
+shift exposes on one side. FF7's field fade (two 160x224 half-screen TILEs) is
+the first user. Tests: `ws_reveal_edge_test`, `ws_reveal_edge_exec_test`,
+`ws_view_anchor_gpu_test`.
+
 ## Opt-in native-wide view anchoring (2026-09-12)
 
 `gpu_ws_set_view_anchor(camera, min, max, active)` reads a game's signed

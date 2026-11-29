@@ -207,6 +207,12 @@ void gpu_ws_set_full_2d(int on);
 void gpu_ws_set_view_anchor(uint32_t camera, uint32_t min, uint32_t max, uint32_t active);
 /* Explicit frame-local origin for titles without bg2d camera sampling hooks. */
 void gpu_ws_set_manual_view_anchor(int enabled, int shift);
+/* Manual room view: camera is the native view's left edge and room_min/max its
+ * permitted range (room right edge = room_max + native width), in the same
+ * signed units. Shifts the wide mirror toward the room interior and pads/clips
+ * rooms narrower than the wide frame. Stays fresh for hold_frames vblanks. */
+void gpu_ws_set_manual_view_room(int enabled, int camera, int room_min, int room_max,
+                                 int hold_frames);
 /* Optional authored scene bounds when native camera locks do not delimit
  * visible geometry. Set before layer setup; disable when leaving the scene.
  * Changes presentation only, and has no effect without view anchoring. */
