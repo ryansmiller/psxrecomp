@@ -1849,7 +1849,7 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
     const int projected = precise && s_depth_valid;
     const int depth_tested = depth_for_triangle(semi, projected);
     if (projected) pgxp_triangle(v, b, depth_tested, 1, perspective);
-    if (s_field_pack && gpu_hd_textures_acquire_draw(tp, cx, cy, lim, s_twin, semi != 0, &s_hd_image)) {
+    if (s_field_pack && gpu_hd_textures_acquire_draw(tp, cx, cy, lim, s_twin, semi >= 0, &s_hd_image)) {
         if (s_hd_image.alpha_mode >= 2 && s_hd_image.alpha_mode <= 4)
             s_hd_draw = hd_texture(&s_hd_image);
         if (s_hd_draw) gpu_hd_textures_note_applied();
