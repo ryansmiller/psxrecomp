@@ -730,6 +730,21 @@ int psx_mod_set_internal_resolution(uint32_t target_lines);
  * machine realtime speed and is for experimental game-owned frame-rate mods.
  */
 int psx_mod_set_native_vblank_rate(uint32_t frames_per_second);
+/*
+ * Whole-game speed multiplier (a title's "game speed" option, like the FFNx
+ * speedhack). 1 is authentic. Above 1 the offline frontend paces each guest
+ * VBlank at period/multiplier, presents one frame in `multiplier` and decimates
+ * host audio by the same factor. Guest timing is unchanged. Ignored in netplay,
+ * manual fast-forward, turbo loads and FMV auto-skip. Callable from activation
+ * or any emulation-thread callback (e.g. per VBlank to hold 1x during movies);
+ * cleared at every session reset. Returns 0 for a multiplier outside 1..8.
+ */
+int psx_mod_set_game_speed(uint32_t multiplier);
+uint32_t psx_mod_game_speed(void);
+/* Local P<player> pad buttons, active-high PSX wire order (bit 4 Up .. 9 R2). */
+uint32_t psx_mod_local_pad_buttons(uint32_t player);
+/* Show a short host on-screen notice (copied; at most 10 s). */
+void psx_mod_osd_message(const char* message, uint32_t duration_ms);
 
 /* Retired temporal-blend APIs. All return 0 without modifying renderer,
  * VSync, guest pacing or presentation state. Old packages must remove their

@@ -1641,6 +1641,41 @@ static int           g_host_refresh_display_idx = -2;
 static uint64_t      g_host_refresh_last_probe_ms = 0;
 static bool          g_mod_native_vblank_rate = false;
 static uint32_t      g_mod_native_vblank_fps = 0;
+/* psx_mod_set_game_speed: persistent whole-game multiplier (1 = authentic).
+ * s_game_speed_audio_div is the divisor in force for the current frame's host
+ * audio (1 whenever the multiplier is not actually applied). */
+static uint32_t      g_mod_game_speed = 1;
+static int           s_game_speed_audio_div = 1;
+/* Game-speed present telemetry (display_timing): host time of each presented
+ * game-speed frame and the count of guest frames that started past their
+ * pacer deadline. */
+static uint64_t      s_game_speed_present_ring[256];
+static uint32_t      s_game_speed_present_n = 0;
+static uint64_t      s_game_speed_late = 0, s_game_speed_frames = 0;
+static void game_speed_timing_json(char* out, int cap) {
+    const uint32_t n = s_game_speed_present_n < 256 ? s_game_speed_present_n : 256;
+    double sum = 0, sq = 0, mx = 0, mn = 1e9;
+    const double f = (double)SDL_GetPerformanceFrequency();
+    uint32_t gaps = 0, over = 0;
+    for (uint32_t i = 1; i < n; ++i) {
+        const uint32_t a = (s_game_speed_present_n - i) & 255u, b = (s_game_speed_present_n - i - 1) & 255u;
+        const double ms = (double)(s_game_speed_present_ring[a] - s_game_speed_present_ring[b]) * 1000.0 / f;
+        if (ms > 100.0) break;  /* a gap from a pause or 1x stretch ends the window */
+        sum += ms; sq += ms * ms; if (ms > mx) mx = ms; if (ms < mn) mn = ms;
+        if (ms > g_frame_period_ms * 1.25) ++over;
+        ++gaps;
+    }
+    const double mean = gaps ? sum / gaps : 0.0;
+    std::snprintf(out, (size_t)cap,
+        "\"game_speed\":%u,\"game_speed_present_gaps\":%u,\"game_speed_present_mean_ms\":%.3f,"
+        "\"game_speed_present_sd_ms\":%.3f,\"game_speed_present_min_ms\":%.3f,"
+        "\"game_speed_present_max_ms\":%.3f,\"game_speed_present_over\":%u,"
+        "\"game_speed_frames\":%llu,\"game_speed_late\":%llu",
+        (unsigned)g_mod_game_speed, gaps, mean,
+        gaps ? std::sqrt(std::max(0.0, sq / gaps - mean * mean)) : 0.0,
+        gaps ? mn : 0.0, mx, over,
+        (unsigned long long)s_game_speed_frames, (unsigned long long)s_game_speed_late);
+}
 /* Activation-time request. -1 means no enabled mod owns load acceleration. */
 static int           g_mod_load_wall_multiplier = -1;
 static int           g_mod_load_release_frames = -1;
@@ -1869,6 +1904,7 @@ static void reset_mod_owned_presentation(void) {
     g_frame_period_ms = live.frame_period_ms;
     g_mod_native_vblank_rate = false;
     g_mod_native_vblank_fps = 0;
+    g_mod_game_speed = 1;
     g_mod_texfilter = -1;
     gr_set_texture_filter(g_video_texfilter);
     if (!first) {
@@ -1922,6 +1958,36 @@ static std::string session_disc_path(const std::filesystem::path& stock_disc) {
         "psxrecomp: stock disc remains %s; mounting private mod cache %s\n",
         stock_disc.string().c_str(), mod_disc.string().c_str());
     return mod_disc.string();
+}
+
+/* Whole-game speed multiplier for a title's "game speed" option (FFNx
+ * speedhack style). 1 restores authentic pacing. While above 1 the offline
+ * frontend paces each guest VBlank at period/multiplier, presents one frame in
+ * `multiplier` and decimates host audio by the same factor (sped-up pitch, no
+ * queue growth). Guest timing is untouched: the guest simply runs more VBlanks
+ * per wall second. Ignored in netplay, during manual fast-forward, turbo
+ * loads and FMV auto-skip. Callable from activation or any emulation-thread
+ * callback (e.g. per VBlank, to hold 1x during movies); cleared at every
+ * session reset. Returns 0 for a multiplier outside 1..8. */
+extern "C" int psx_mod_set_game_speed(uint32_t multiplier) {
+    if (multiplier < 1 || multiplier > 8) return 0;
+    g_mod_game_speed = multiplier;
+    return 1;
+}
+extern "C" uint32_t psx_mod_game_speed(void) { return g_mod_game_speed; }
+/* Local pad buttons for a title hotkey: the resolved pad word the guest is
+ * about to read for `player`, active-high in PSX wire order (bit 0 Select,
+ * 3 Start, 4 Up, 5 Right, 6 Down, 7 Left, 8 L2, 9 R2, 10 L1, 11 R1, ...).
+ * 0 for an unknown player. Read-only; never changes routing. */
+extern "C" uint32_t psx_mod_local_pad_buttons(uint32_t player) {
+    if (player >= PSX_MAX_PLAYERS) return 0;
+    return (uint16_t)~sio_get_pad_buttons_slot((int)player);
+}
+/* Short host notice from a title mod (e.g. "Game speed: 2x"). Emulation
+ * thread; copies the text. */
+extern "C" void psx_mod_osd_message(const char* message, uint32_t duration_ms) {
+    if (!message || !*message) return;
+    host_osd_push(message, duration_ms > 10000u ? 10000 : (int)duration_ms);
 }
 
 extern "C" int psx_mod_set_native_vblank_rate(
@@ -4219,6 +4285,11 @@ extern "C" void psx_display_timing_json(char *out, int cap) {
         (unsigned long long)shadow.pauses, (double)shadow.last_r,
         (double)shadow.last_ratio, (double)shadow.gain,
         manual_fast_forward_multiplier(), g_fast_forward_toggle_mode ? 1 : 0, swaps);
+    const size_t used = std::strlen(out);
+    if (used + 2 < (size_t)cap) {
+        out[used] = ',';
+        game_speed_timing_json(out + used + 1, cap - (int)used - 1);
+    }
 }
 
 static int present_should_wall_pace(void) {
@@ -4684,7 +4755,33 @@ static void sdl_audio_pump(bool discard_output = false) {
 
     audio_trace_event(AUDIO_EV_RENDER, (uint32_t)frames, queued);
 
-    const int host_frames = (int)spu_output_pop(sdl_audio_buf, (uint32_t)frames);
+    int host_frames = (int)spu_output_pop(sdl_audio_buf, (uint32_t)frames);
+    {
+        /* Game speed: average each group of `div` guest frames into one host
+         * frame so a sped-up game plays sped-up audio at the device rate.
+         * The partial group carries over to the next pump. */
+        static int32_t acc_l, acc_r;
+        static int acc_n;
+        const int div = discard_output ? 1 : s_game_speed_audio_div;
+        if (div > 1) {
+            int out = 0;
+            for (int i = 0; i < host_frames; ++i) {
+                acc_l += sdl_audio_buf[2 * i];
+                acc_r += sdl_audio_buf[2 * i + 1];
+                if (++acc_n == div) {
+                    sdl_audio_buf[2 * out] = (int16_t)(acc_l / div);
+                    sdl_audio_buf[2 * out + 1] = (int16_t)(acc_r / div);
+                    ++out;
+                    acc_l = acc_r = 0;
+                    acc_n = 0;
+                }
+            }
+            host_frames = out;
+        } else {
+            acc_l = acc_r = 0;
+            acc_n = 0;
+        }
+    }
     if (discard_output) {
         g_turbo_audio_sink_frames += (uint64_t)host_frames;
         audio_trace_event(AUDIO_EV_SINK_DROP, (uint32_t)host_frames, 0);
@@ -10397,6 +10494,14 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                                              g_hotkey_pad_fast_forward)));
     }
 
+    /* Title game speed (psx_mod_set_game_speed): offline play only, and it
+     * yields to every other accelerated mode. */
+    const bool game_speed_active = g_mod_game_speed > 1 && !manual_turbo_requested &&
+        !turbo_loads_active && !fmv_skip_active && !g_headless &&
+        !psx_netplay_active() && !psx_netplay_is_resimulating() &&
+        !psx_selfcheck_resim_active();
+    s_game_speed_audio_div = game_speed_active ? (int)g_mod_game_speed : 1;
+
 #ifndef PSX_SDL_NO_AUDIO
     /* Optional turbo host sink advances the canonical SPU on the exact guest
      * sample budget but drops accelerated output before SDL. This is distinct
@@ -10489,11 +10594,13 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
          * Rewind / Save states so the launcher's binding editor covers it.
          * g_manual_turbo_latched is the press-to-lock twin (TurboToggle /
          * fast_forward_toggle_pad) and drives the same path. */
+        static uint32_t game_speed_skip = 0;
         if (manual_turbo_requested) {
             const double mult = manual_fast_forward_multiplier();
             const int present_every = psx_fast_forward_present_every(mult);
             manual_turbo_active = true;
             s_presentation_fast_forward = 1;
+            game_speed_skip = 0;
             if (!turbo_was_down && !g_manual_turbo_latched) {
                 char msg[40];
                 if (mult < 0)
@@ -10516,9 +10623,25 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
                 ep.skip_pace = 1;
                 return ep;  /* skip render this frame */
             }
+        } else if (game_speed_active) {
+            /* Game speed: run the first N-1 guest VBlanks of each group
+             * unpaced and unpresented, then let the Nth take the ordinary
+             * 1x present + pacing path below. Presents therefore keep the
+             * stock cadence (one per guest frame period, the same pacer
+             * and swap policy as 1x) and always show the newest frame. */
+            turbo_skip = 0;
+            turbo_was_down = 0;
+            s_presentation_fast_forward = 1;
+            ++s_game_speed_frames;
+            game_speed_skip = (game_speed_skip + 1) % g_mod_game_speed;
+            if (game_speed_skip != 0) {
+                ep.skip_pace = 1;
+                return ep;
+            }
         } else {
             turbo_skip = 0;
             turbo_was_down = 0;
+            game_speed_skip = 0;
         }
     }
 
@@ -10612,7 +10735,13 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
 #endif
             PSX_METAL_TIMING_SCOPE(pacer_timing, "offline-pacer");
             const uint64_t dyn_t0 = SDL_GetPerformanceCounter();
+            if (game_speed_active && s_frame_pacer.next_deadline &&
+                dyn_t0 >= s_frame_pacer.next_deadline)
+                ++s_game_speed_late;
             frame_pacer_wait(&s_frame_pacer, g_frame_period_ms);
+            if (game_speed_active)
+                s_game_speed_present_ring[(s_game_speed_present_n++) & 255u] =
+                    SDL_GetPerformanceCounter();
             const uint64_t waited = SDL_GetPerformanceCounter() - dyn_t0;
             if (g_dynres.active) g_dynres.pacer_ticks += waited;
             g_frame_report_wait_ticks += waited;
