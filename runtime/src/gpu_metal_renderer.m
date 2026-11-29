@@ -554,10 +554,11 @@ static NSString *const k_source =
     "        }\n"
     "        if (!(f & 2u)) rgb = clamp(rgb * colour * (255.0 / 128.0), 0.0, 1.0);\n"
     "    }\n"
+    /* Match OpenGL's sub-byte tolerance at exact 5-bit dither thresholds. */
     "    if ((f & 16u) && u.dither != 0u) {\n"
     "        const float m[16] = {-4.0,0.0,-3.0,1.0, 2.0,-2.0,3.0,-1.0, -3.0,1.0,-4.0,0.0, 3.0,-1.0,2.0,-2.0};\n"
     "        int2 p = (u.dither == 2u ? int2(in.position.xy) : int2(floor(in.npos))) & 3;\n"
-    "        rgb = clamp(floor((rgb * 255.0 + m[p.y * 4 + p.x]) / 8.0), 0.0, 31.0) * (8.0 / 255.0);\n"
+    "        rgb = clamp(floor((rgb * 255.0 + m[p.y * 4 + p.x] + 1.0 / 4096.0) / 8.0), 0.0, 31.0) * (8.0 / 255.0);\n"
     "    }\n"
     "    uint semi = (f >> 5) & 7u;\n"
     "    if (semi != 0u && (!(f & 1u) || stp != 0u)) {\n"

@@ -1801,7 +1801,9 @@ static const char *PRESENT_FS =
  * VRAM grid (v_npos is the fragment's native position), so guest-visible
  * VRAM is the same at every internal scale; 2 = elective finer pattern per
  * internal-resolution pixel; 0 = off (true colour). The result is written
- * in the surface's colour basis (u_accurate). */
+ * in the surface's colour basis (u_accurate). As in Metal, allow
+ * 1/4096 of an RGB byte for interpolation and modulation roundoff at
+ * an exact 5-bit threshold. The conversion still truncates. */
 #define PSX_DITHER_GLSL \
     "uniform int u_dither;\n" \
     "uniform int u_accurate;  /* [video] accurate_blending: VRAM in the k*8/255 basis */\n" \
@@ -1810,7 +1812,7 @@ static const char *PRESENT_FS =
     "  ivec2 p = (u_dither == 2 ? ivec2(gl_FragCoord.xy) : ivec2(floor(npos))) & 3;\n" \
     "  const float m[16] = float[16](-4.0,0.0,-3.0,1.0, 2.0,-2.0,3.0,-1.0,\n" \
     "                                -3.0,1.0,-4.0,0.0, 3.0,-1.0,2.0,-2.0);\n" \
-    "  vec3 k = clamp(floor((c * 255.0 + m[p.y * 4 + p.x]) / 8.0), 0.0, 31.0);\n" \
+    "  vec3 k = clamp(floor((c * 255.0 + m[p.y * 4 + p.x] + 1.0 / 4096.0) / 8.0), 0.0, 31.0);\n" \
     "  return u_accurate != 0 ? k * (8.0 / 255.0) : k / 31.0;   /* the surface's basis */\n" \
     "}\n"
 static const char *GEO_VS =
