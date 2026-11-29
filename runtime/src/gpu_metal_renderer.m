@@ -313,6 +313,40 @@ static NSString *const k_source =
     "    }\n"
     "    dst.write(float4(rgb, 1.0), d);\n"
     "}\n"
+    /* gr_wide_resample: rows of one wide surface redrawn as an affine
+     * resample of other rows of it (surface pixels). Source rect sx0..sx1,
+     * sy0..sy1; texels and blending as wide_feedback, with no transparent
+     * texel (the source is a framebuffer image). A source position outside
+     * the source rect takes its nearest edge pixel, so destination corners a
+     * rotated map leaves uncovered smear the edge instead of keeping stale
+     * pixels. */
+    "struct RsOp { float a, b, c, d, e, f; int x, y, w, h, sx0, sy0, sx1, sy1; uint color, flags; };\n"
+    "kernel void wide_resample(texture2d<float, access::read_write> t [[texture(0)]],\n"
+    "                          constant RsOp &o [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
+    "    if (g.x >= uint(o.w) || g.y >= uint(o.h)) return;\n"
+    "    uint2 d = uint2(uint(o.x) + g.x, uint(o.y) + g.y);\n"
+    "    float px = float(d.x) + 0.5, py = float(d.y) + 0.5;\n"
+    "    int sx = int(floor(o.a * px + o.b * py + o.c)), sy = int(floor(o.d * px + o.e * py + o.f));\n"
+    "    sx = clamp(sx, o.sx0, o.sx1 - 1);\n"
+    "    sy = clamp(sy, o.sy0, o.sy1 - 1);\n"
+    "    float3 rgb = t.read(uint2(uint(sx), uint(sy))).rgb;\n"
+    "    rgb = floor(floor(rgb * 255.0 + 0.5) / 8.0) * (8.0 / 255.0);\n"
+    "    if (!(o.flags & 1u)) {\n"
+    "        float3 m = float3(float(o.color & 255u), float((o.color >> 8) & 255u), float((o.color >> 16) & 255u));\n"
+    "        rgb = clamp(rgb * m / 255.0 * 2.0, 0.0, 1.0);\n"
+    "    }\n"
+    "    uint semi = (o.flags >> 4) & 7u;\n"
+    "    if (semi != 0u) {\n"
+    "        float3 b = t.read(d).rgb;\n"
+    "        const float half_ = 128.0 / 255.0, quarter = 64.0 / 255.0;\n"
+    "        if (semi == 1u) rgb = b * half_ + rgb * half_;\n"
+    "        else if (semi == 2u) rgb = b + rgb;\n"
+    "        else if (semi == 3u) rgb = b - rgb;\n"
+    "        else rgb = b + rgb * quarter;\n"
+    "        rgb = clamp(rgb, 0.0, 1.0);\n"
+    "    }\n"
+    "    t.write(float4(rgb, 1.0), d);\n"
+    "}\n"
     /* Primitives, as gpu_gl_renderer.c's GEO and TEX programs. Blending and
      * the mask check read the destination in the shader (Apple GPUs keep
      * per-pixel submission order), so every mode is one pass. */
@@ -502,7 +536,8 @@ static NSString *const k_source =
 static id<MTLDevice> s_device;
 static id<MTLCommandQueue> s_queue;
 static id<MTLComputePipelineState> s_fill, s_upload, s_gather, s_scatter, s_export, s_pack,
-    s_export_present, s_resolve_present, s_fxaa_present, s_wide_fill, s_wide_feedback, s_wide_center;
+    s_export_present, s_resolve_present, s_fxaa_present, s_wide_fill, s_wide_feedback, s_wide_center,
+    s_wide_resample;
 static id<MTLRenderPipelineState> s_draw, s_draw_depth, s_write_depth;
 static id<MTLDepthStencilState> s_no_depth_test, s_test_depth, s_store_depth;
 static id<MTLRenderCommandEncoder> s_render;
@@ -620,6 +655,7 @@ static int device_ready(void) {
     s_wide_fill = pipeline(library, @"wide_fill");
     s_wide_feedback = pipeline(library, @"wide_feedback");
     s_wide_center = pipeline(library, @"wide_center");
+    s_wide_resample = pipeline(library, @"wide_resample");
     MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
     rd.vertexFunction = [library newFunctionWithName:@"draw_vs"];
     rd.fragmentFunction = [library newFunctionWithName:@"draw_fs"];
@@ -639,7 +675,7 @@ static int device_ready(void) {
     s_queue = [s_device newCommandQueue];
     ok = s_fill && s_upload && s_gather && s_scatter && s_export && s_pack && s_export_present &&
          s_resolve_present && s_fxaa_present && s_wide_fill && s_wide_feedback && s_wide_center &&
-         s_draw && s_draw_depth && s_write_depth && s_no_depth_test && s_test_depth &&
+         s_wide_resample && s_draw && s_draw_depth && s_write_depth && s_no_depth_test && s_test_depth &&
          s_store_depth && s_queue;
     return ok;
 }
@@ -2042,6 +2078,55 @@ static void mb_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x,
     dispatch_on(e, s_wide_feedback, &op, (NSUInteger)op.w, (NSUInteger)op.h);
 }
 
+typedef struct {
+    float a, b, c, d, e, f;
+    int32_t x, y, w, h, sx0, sy0, sx1, sy1;
+    uint32_t color, flags;
+} MetalResampleOp;
+
+static void mb_wide_resample(int base_x, const float m[6], int src_y0, int src_y1,
+                             int dst_y0, int dst_y1, int r, int g, int b, int raw, int semi) {
+    const int surf = wide_surface(base_x, 0);
+    if (surf < 0 || !m) return;
+    if (src_y0 < 0) src_y0 = 0;
+    if (dst_y0 < 0) dst_y0 = 0;
+    if (src_y1 > VRAM_H) src_y1 = VRAM_H;
+    if (dst_y1 > VRAM_H) dst_y1 = VRAM_H;
+    if (src_y1 <= src_y0 || dst_y1 <= dst_y0 || (src_y0 < dst_y1 && dst_y0 < src_y1)) return;
+    const int S = s_scale, W = s_wide_w;
+    const int x0 = s_view_pad_left, x1 = W - s_view_pad_right;
+    if (x1 <= x0) return;
+    /* Surface column = VRAM x + dx. In surface pixels p (centres), the source
+     * pixel is S * (M (p / S - dx) + dx) per axis. */
+    const double dx = (double)(s_wide_off + s_view_shift - base_x);
+    MetalResampleOp op;
+    memset(&op, 0, sizeof op);
+    op.a = m[0];
+    op.b = m[1];
+    op.c = (float)(S * (m[2] + dx - m[0] * dx));
+    op.d = m[3];
+    op.e = m[4];
+    op.f = (float)(S * (m[5] - m[3] * dx));
+    op.x = x0 * S;
+    op.y = dst_y0 * S;
+    op.w = (x1 - x0) * S;
+    op.h = (dst_y1 - dst_y0) * S;
+    op.sx0 = x0 * S;
+    op.sx1 = x1 * S;
+    op.sy0 = src_y0 * S;
+    op.sy1 = src_y1 * S;
+    op.color = (uint32_t)(r & 255) | ((uint32_t)(g & 255) << 8) | ((uint32_t)(b & 255) << 16);
+    op.flags = (raw ? 1u : 0u) | (semi >= 0 ? (uint32_t)((semi & 3) + 1) << 4 : 0u);
+    id<MTLComputeCommandEncoder> e = compute();
+    [e setComputePipelineState:s_wide_resample];
+    [e setTexture:s_wide_tex[surf] atIndex:0];
+    [e setBytes:&op length:sizeof op atIndex:1];
+    const NSUInteger tw = s_wide_resample.threadExecutionWidth;
+    const NSUInteger th = s_wide_resample.maxTotalThreadsPerThreadgroup / tw;
+    [e dispatchThreads:MTLSizeMake((NSUInteger)op.w, (NSUInteger)op.h, 1)
+        threadsPerThreadgroup:MTLSizeMake(tw, th, 1)];
+}
+
 static int mb_render_wide_display(uint32_t *out, int pitch, int base_x, int disp_y, int disp_h) {
     const int surf = wide_surface(base_x, 0);
     if (surf < 0) return 0;
@@ -2150,6 +2235,7 @@ static const GpuRenderBackend k_metal = {
     .render_wide_display = mb_render_wide_display,
     .wide_dump_full = mb_wide_dump_full,
     .wide_set_clip_x = mb_wide_set_clip_x,
+    .wide_resample = mb_wide_resample,
 };
 
 const GpuRenderBackend *metal_backend_get(void) {

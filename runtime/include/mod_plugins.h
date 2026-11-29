@@ -504,6 +504,13 @@ void psx_mod_tag_world_primitive(uint32_t primitive, int is_world);
  * motion trail: native-wide continues it into the bands. Tag it each frame
  * after the title built it; inert at native 4:3. */
 void psx_mod_tag_feedback_rect(uint32_t primitive);
+/* A grid of count 15-bit textured quads (P_TAG addresses first + i * stride)
+ * that together resample one framebuffer region into another with a single
+ * affine map, such as a swirl or zoom transition sampling its previous frame.
+ * Native-wide redraws the destination across the whole wide frame from the
+ * wide source instead of mirroring each quad. Tag every frame while the grid
+ * is drawn (a tag lapses after 3 frames); inert at native 4:3. */
+void psx_mod_tag_resample_quads(uint32_t first, uint32_t count, uint32_t stride);
 /* Enable aspect-derived column selection for a title that opted into the
  * auto_backdrop detector. No effect on titles that did not opt in. */
 void psx_mod_set_adaptive_backdrop_preload(int enabled);

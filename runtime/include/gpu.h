@@ -604,6 +604,16 @@ void gpu_ws_tag_repeat_rect(uint32_t prim, int32_t period);
  * continues it into the bands from the source buffer's wide surface.
  * Packet-guarded for the current frame; canonical VRAM is untouched. */
 void gpu_ws_tag_feedback_rect(uint32_t prim);
+/* Title-identified grid of 15-bit textured quads (count P_TAGs from first,
+ * stride bytes apart) that together resample one region of a framebuffer into
+ * another with one affine map, e.g. a zoom/rotate transition fed by its own
+ * previous frame. While tagged (re-tag at least every 3 frames), native-wide
+ * redraws the destination across the whole wide surface from the source rows
+ * of that surface with the map fitted to the packets, instead of mirroring
+ * each quad, and mirrors the title's full-width feedback copies into it.
+ * Backends without gr_wide_resample keep the per-quad mirror. Canonical VRAM
+ * and 4:3 output are unchanged. */
+void gpu_ws_tag_resample_quads(uint32_t first, uint32_t count, uint32_t stride);
 /* Title-identified flat screen mask: extend vertical sides or horizontal
  * letterbox panels to adaptive edges, preserving the interior opening.
  * Packet guarded, cleared on reset/load, inert outside native-wide gameplay. */

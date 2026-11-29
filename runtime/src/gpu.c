@@ -263,6 +263,19 @@ static int ws_reveal_edge_tags_used;   /* skip the lookup until a title tags */
 static WsRadialScreenMaskTag ws_radial_screen_mask_tags[WS_RADIAL_MASK_TAG_COUNT];
 static WsRepeatRectTag ws_repeat_rect_tags[WS_REPEAT_RECT_TAG_TABLE_SIZE];
 static WsRepeatRectTag ws_feedback_rect_tags[WS_REPEAT_RECT_TAG_TABLE_SIZE];
+/* gpu_ws_tag_resample_quads: title-tagged grids of 15-bit textured quads that
+ * resample one framebuffer region into another (a zoom/rotate transition). */
+#define WS_RESAMPLE_GROUPS 4
+#define WS_RESAMPLE_LIFE   3u   /* frames a tag stays live without a re-tag */
+typedef struct {
+    uint32_t first, count, stride;   /* P_TAG of quad 0, quads, bytes between */
+    uint32_t tagged, applied;        /* frames */
+    int used, applied_valid;
+} WsResampleGroup;
+static WsResampleGroup ws_resample_groups[WS_RESAMPLE_GROUPS];
+static void ws_resample_groups_clear(void) {
+    memset(ws_resample_groups, 0, sizeof ws_resample_groups);
+}
 static uint32_t ws_last_tag_stamp = (uint32_t)-1000; /* frame of newest tag */
 static uint32_t ws_last_3d_stamp  = (uint32_t)-1000; /* frame of newest shaded prim (diagnostic) */
 extern uint64_t s_frame_count;               /* defined in debug_server.c */
@@ -4472,6 +4485,7 @@ static void gpu_reset_state(int clear_vram) {
     ws_radial_mask_clear(ws_radial_screen_mask_tags);
     ws_repeat_rect_tag_clear(ws_repeat_rect_tags);
     ws_repeat_rect_tag_clear(ws_feedback_rect_tags);
+    ws_resample_groups_clear();
     polyline_color = 0;
     polyline_prev_x = polyline_prev_y = 0;
     polyline_prev_c = 0;
@@ -6110,7 +6124,144 @@ static void gp0_exec_textured_tri(void) {
 }
 
 /* Execute textured quad (GP0 0x2C-0x2F) */
+void gpu_ws_tag_resample_quads(uint32_t first, uint32_t count, uint32_t stride) {
+    if (!ws_native_wide_configured()) return;
+    first &= 0x1FFFFFFFu;
+    if ((first & 3u) || (stride & 3u) || stride < 40u || count < 3u || count > 1024u ||
+        first >= psx_ram_live_bytes() ||
+        (uint64_t)first + (uint64_t)count * stride > psx_ram_live_bytes())
+        return;
+    const uint32_t now = (uint32_t)s_frame_count;
+    WsResampleGroup *slot = NULL;
+    for (int i = 0; i < WS_RESAMPLE_GROUPS; i++) {
+        WsResampleGroup *g = &ws_resample_groups[i];
+        if (g->used && g->first == first) { slot = g; break; }
+    }
+    if (!slot) {
+        for (int i = 0; i < WS_RESAMPLE_GROUPS && !slot; i++)
+            if (!ws_resample_groups[i].used || now - ws_resample_groups[i].tagged > WS_RESAMPLE_LIFE)
+                slot = &ws_resample_groups[i];
+        if (!slot) return;
+        memset(slot, 0, sizeof *slot);
+        slot->used = 1;
+        slot->first = first;
+    }
+    slot->count = count;
+    slot->stride = stride;
+    slot->tagged = now;
+}
+
+static int ws_resample_live(void) {
+    const uint32_t now = (uint32_t)s_frame_count;
+    for (int i = 0; i < WS_RESAMPLE_GROUPS; i++)
+        if (ws_resample_groups[i].used && now - ws_resample_groups[i].tagged <= WS_RESAMPLE_LIFE)
+            return 1;
+    return 0;
+}
+
+/* Fits the destination-to-source affine map of a tagged quad grid from the
+ * packets in RAM (vertex 0 and its UV of every quad, VRAM coordinates under
+ * the current draw offset) and redraws the destination rows of the wide
+ * surface from its source rows with it. 0 = not a usable grid. */
+static int ws_resample_apply(const WsResampleGroup *g, int base) {
+    double n = 0, sx = 0, sy = 0, su = 0, sv = 0;
+    double xx = 0, xy = 0, yy = 0, xu = 0, yu = 0, xv = 0, yv = 0;
+    int v_min = 512, v_max = -1;
+    uint32_t w0_first = 0, tp_first = 0;
+    for (uint32_t k = 0; k < g->count; k++) {
+        const uint32_t a = g->first + k * g->stride + 4u;
+        const uint32_t w0 = psx_read_word(a), w1 = psx_read_word(a + 4u);
+        const uint32_t w2 = psx_read_word(a + 8u), w4 = psx_read_word(a + 16u);
+        const uint32_t w8 = psx_read_word(a + 32u);
+        if (((w0 >> 24) & 0xFCu) != 0x2Cu) return 0;
+        const uint32_t tp = (w4 >> 16) & 0xFFFFu;
+        if (((tp >> 7) & 3u) != 2u) return 0;
+        if (k == 0) { w0_first = w0; tp_first = tp; }
+        const double X = sign_extend(w1 & 0x7FFu, 11) + draw_offset_x;
+        const double Y = sign_extend((w1 >> 16) & 0x7FFu, 11) + draw_offset_y;
+        const int base_y = (int)((tp >> 4) & 1u) * 256;
+        const double U = (double)((tp & 0xFu) * 64u + (w2 & 0xFFu));
+        const double V = (double)(base_y + (int)((w2 >> 8) & 0xFFu));
+        const int v3 = base_y + (int)((w8 >> 8) & 0xFFu);
+        if ((int)V < v_min) v_min = (int)V;
+        if (v3 > v_max) v_max = v3;
+        n += 1; sx += X; sy += Y; su += U; sv += V;
+        xx += X * X; xy += X * Y; yy += Y * Y;
+        xu += X * U; yu += Y * U; xv += X * V; yv += Y * V;
+    }
+    const double mx = sx / n, my = sy / n, mu = su / n, mv = sv / n;
+    const double cxx = xx - n * mx * mx, cxy = xy - n * mx * my, cyy = yy - n * my * my;
+    const double cxu = xu - n * mx * mu, cyu = yu - n * my * mu;
+    const double cxv = xv - n * mx * mv, cyv = yv - n * my * mv;
+    const double det = cxx * cyy - cxy * cxy;
+    if (!(det > 1e-6 * (cxx * cyy + 1.0))) return 0;
+    float m[6];
+    m[0] = (float)((cxu * cyy - cyu * cxy) / det);
+    m[1] = (float)((cyu * cxx - cxu * cxy) / det);
+    m[2] = (float)(mu - m[0] * mx - m[1] * my);
+    m[3] = (float)((cxv * cyy - cyv * cxy) / det);
+    m[4] = (float)((cyv * cxx - cxv * cxy) / det);
+    m[5] = (float)(mv - m[3] * mx - m[4] * my);
+    /* The source must be this framebuffer (the same wide surface). */
+    if (mu < base || mu >= base + ws_disp_w()) return 0;
+    const int semi = (w0_first >> 25) & 1u ? (int)((tp_first >> 5) & 3u) : -1;
+    gr_wide_resample(base, m, v_min, v_max + 1, (int)draw_area_top,
+                     (int)draw_area_bottom + 1, (int)(w0_first & 0xFFu),
+                     (int)((w0_first >> 8) & 0xFFu), (int)((w0_first >> 16) & 0xFFu),
+                     (int)((w0_first >> 24) & 1u), semi);
+    return 1;
+}
+
+/* A quad of a live tagged grid: the first one of the grid this frame redraws
+ * the whole destination across the wide surface; every member then draws
+ * canonically only. 1 = the caller skips the wide mirror. */
+static int ws_resample_quad(void) {
+    if (gp0_cmd_source_addr == UINT32_MAX || !ws_native_wide_active() ||
+        !gr_wide_resample_supported() || !ws_is_fb_base(draw_area_left))
+        return 0;
+    const uint32_t address = gp0_cmd_source_addr & 0x1FFFFFFFu;
+    const uint32_t now = (uint32_t)s_frame_count;
+    for (int i = 0; i < WS_RESAMPLE_GROUPS; i++) {
+        WsResampleGroup *g = &ws_resample_groups[i];
+        if (!g->used || now - g->tagged > WS_RESAMPLE_LIFE) continue;
+        const uint32_t start = g->first + 4u;
+        if (address < start || address >= start + g->count * g->stride ||
+            (address - start) % g->stride) continue;
+        if (!g->applied_valid || g->applied != now) {
+            if (!ws_resample_apply(g, (int)draw_area_left)) return 0;
+            g->applied = now;
+            g->applied_valid = 1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+/* A full-width copy between rows of one framebuffer while a resample grid is
+ * live (its feedback copy) copies the wide surface's rows too. */
+static void ws_resample_copy(int src_x, int src_y, int dst_x, int dst_y, int w, int h) {
+    if (src_x != dst_x || w != ws_disp_w() || !ws_native_wide_active() ||
+        !gr_wide_resample_supported() || !ws_is_fb_base((uint32_t)src_x) ||
+        !ws_resample_live())
+        return;
+    if (src_y + h > 512 || dst_y + h > 512 || (src_y < dst_y + h && dst_y < src_y + h))
+        return;
+    const float m[6] = { 1.0f, 0.0f, 0.0f, 0.0f, 1.0f, (float)(src_y - dst_y) };
+    gr_wide_resample(src_x, m, src_y, src_y + h, dst_y, dst_y + h, 128, 128, 128, 1, -1);
+}
+
+static void gp0_exec_textured_quad_draw(void);
 static void gp0_exec_textured_quad(void) {
+    if (ws_resample_quad()) {
+        gr_wide_disable_target();
+        gp0_exec_textured_quad_draw();
+        ws_nw_sync_target();
+        return;
+    }
+    gp0_exec_textured_quad_draw();
+}
+
+static void gp0_exec_textured_quad_draw(void) {
     if (native_wide_projective_draw()) return;
     uint32_t color24 = gp0_cmd_buf[0] & 0xFFFFFFu;
     int semi_trans = (gp0_cmd_buf[0] >> 25) & 1;
@@ -8296,6 +8447,7 @@ static void gp0_dispatch_command(uint8_t opcode) {
             if (w == 0) w = 0x400;
             if (h == 0) h = 0x200;
             gr_copy_rect(src_x, src_y, dst_x, dst_y, w, h);
+            ws_resample_copy(src_x, src_y, dst_x, dst_y, w, h);
             break;
         }
 
@@ -9003,6 +9155,7 @@ int gpu_snapshot_read(const uint8_t *p, uint32_t len) {
     ws_radial_mask_clear(ws_radial_screen_mask_tags);
     ws_repeat_rect_tag_clear(ws_repeat_rect_tags);
     ws_repeat_rect_tag_clear(ws_feedback_rect_tags);
+    ws_resample_groups_clear();
     /* Sync renderer clip/scissor to restored GP0(E3/E4); vars alone leave GL
      * on a stale draw area after savestate load. */
     gr_set_draw_area((int)draw_area_left, (int)draw_area_top,

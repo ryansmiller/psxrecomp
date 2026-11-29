@@ -3947,6 +3947,10 @@ extern "C" void psx_mod_tag_world_primitive(uint32_t primitive, int is_world) {
 extern "C" void psx_mod_tag_feedback_rect(uint32_t primitive) {
     gpu_ws_tag_feedback_rect(primitive);
 }
+extern "C" void psx_mod_tag_resample_quads(uint32_t first, uint32_t count,
+                                           uint32_t stride) {
+    gpu_ws_tag_resample_quads(first, count, stride);
+}
 
 extern "C" void psx_mod_set_adaptive_backdrop_preload(int enabled) {
     gpu_ws_set_adaptive_backdrop_preload(enabled);

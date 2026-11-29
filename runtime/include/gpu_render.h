@@ -163,6 +163,18 @@ void gr_wide_clear_margins(int base_x, int y, int h, uint16_t color, int sides);
  * is the PS1 mode 0..3 or -1 for opaque. */
 void gr_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x, int dst_y,
                            int w, int h, int r, int g, int b, int raw, int semi);
+/* Redraws wide-surface rows [dst_y0, dst_y1) of base_x, every column, as an
+ * affine resample of rows [src_y0, src_y1) of the same surface (rows must not
+ * overlap). m maps VRAM destination (x, y) to VRAM source (u, v):
+ * u = m[0] x + m[1] y + m[2], v = m[3] x + m[4] y + m[5]; band columns are
+ * x < base_x or x >= base_x + display width. A source position outside the
+ * source rows or the surface takes the nearest edge pixel. r, g, b, raw
+ * and semi as gr_wide_feedback_rect (semi -1 = opaque). Wide surface only;
+ * canonical VRAM is untouched. gr_wide_resample_supported() is 0 when the
+ * backend lacks it (the call is then a no-op). */
+void gr_wide_resample(int base_x, const float m[6], int src_y0, int src_y1,
+                      int dst_y0, int dst_y1, int r, int g, int b, int raw, int semi);
+int  gr_wide_resample_supported(void);
 int  gr_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh, int base_x);
 int  gr_render_wide_display(uint32_t *out, int pitch, int base_x,
                             int disp_y, int disp_h);
@@ -265,6 +277,10 @@ typedef struct GpuRenderBackend {
     void (*display_mode_changed)(void);
     /* Appended: gr_wide_set_clip_x. NULL = mirrors are not clipped in X. */
     void (*wide_set_clip_x)(int x0, int x1);
+    /* Appended: gr_wide_resample. NULL = unsupported (gpu.c keeps mirrors). */
+    void (*wide_resample)(int base_x, const float m[6], int src_y0, int src_y1,
+                          int dst_y0, int dst_y1, int r, int g, int b, int raw,
+                          int semi);
 } GpuRenderBackend;
 
 enum { GR_HD_NOTE_INVALIDATE = 0, GR_HD_NOTE_TRACK_UPLOAD = 1,

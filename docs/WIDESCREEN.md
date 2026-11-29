@@ -36,6 +36,31 @@ all at or below row 166, so below the viewport only primitives that cross row
 166 reach the extension. Filling the rest needs those Y bounds widened
 render-side like the `screen_x_sites` X bounds (recompiler + overlay regen).
 
+## Resample-grid transitions (battle swirl) (2026-11-29)
+
+Some transitions redraw the frame from its own previous frame through a grid
+of textured quads: FF7's battle swirl (`SysBattleSwirlRender`) draws a 10x7
+grid of 15-bit POLY_FT4 cells sampling a copy of the last frame at (0,8) into
+(0,240) with one rotate/zoom map, then copies the result back. Mirroring the
+cells only reaches the bands where a cell overhangs the 4:3 edge and samples
+canonical VRAM, so the field stood still in the bands. A title plugin tags
+the grid each frame with `psx_mod_tag_resample_quads(first, count, stride)`
+(lapses after 3 frames). While tagged, in native-wide:
+
+- the first member quad drawn in a frame fits the destination-to-source
+  affine map from every cell's vertex 0 and UV (least squares, VRAM
+  coordinates) and `gr_wide_resample` redraws the draw area's rows, every
+  wide column, from the source rows of the same wide surface (modulation and
+  semi mode from the packet, source clamped to its rect);
+- member quads draw canonically only (no per-quad mirror);
+- a full-display-width VRAM copy between rows of that framebuffer (the
+  feedback copy) also copies the wide surface's rows.
+
+The result is a true 16:9 swirl of the 16:9 field image. Render-only:
+canonical VRAM and 4:3 are unchanged, and backends without `wide_resample`
+(software, OpenGL today) keep the per-quad mirror. Metal implements it
+(`wide_resample` kernel).
+
 ## Finite 2D backdrop falls back to 4:3 (2026-10-07)
 
 Pre-rendered 2D scenes draw their background as a few large textured

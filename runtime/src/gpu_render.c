@@ -379,6 +379,12 @@ void gr_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x, int ds
         g_b->wide_feedback_rect(src_base, src_x, src_y, dst_x, dst_y, w, h, r, g, b,
                                 raw, semi);
 }
+void gr_wide_resample(int base_x, const float m[6], int src_y0, int src_y1,
+                      int dst_y0, int dst_y1, int r, int g, int b, int raw, int semi) {
+    if (g_b->wide_resample)
+        g_b->wide_resample(base_x, m, src_y0, src_y1, dst_y0, dst_y1, r, g, b, raw, semi);
+}
+int gr_wide_resample_supported(void) { return g_b->wide_resample != NULL; }
 int gr_render_wide_display(uint32_t *out, int pitch, int base_x,
                            int disp_y, int disp_h) {
     if (g_b->render_wide_display)
