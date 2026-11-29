@@ -189,6 +189,7 @@ static inline RTarget rt_hires(void) {
  * (top/bottom edge flicker as the buffers flip). Canonical VRAM never showed
  * this because its draw-area clip already confines it. Scale matches SSAA. */
 static int view_enabled, view_shift, view_pad_left, view_pad_right;
+static int wide_clip_on, wide_clip_x0, wide_clip_x1;   /* VRAM columns (sw_wide_set_clip_x) */
 /* gpu.c: a registered full-height viewport's band rows (docs/WIDESCREEN.md). */
 extern int gpu_ws_full_height_rows(int x0, int y0, int x1, int y1, int *row0, int *row1);
 static inline RTarget rt_wide(void) {
@@ -204,6 +205,11 @@ static inline RTarget rt_wide(void) {
     t.cx1 = view_pad_left * s; t.cy1 = y1 * s;
     t.cx2 = (g_wide_w - view_pad_right) * s - 1;
     t.cy2 = y2 * s + (s - 1);
+    if (wide_clip_on) {
+        const int dx = g_wide_off + view_shift - g_wide_cur_base;
+        if (t.cx1 < (wide_clip_x0 + dx) * s) t.cx1 = (wide_clip_x0 + dx) * s;
+        if (t.cx2 > (wide_clip_x1 + dx) * s + (s - 1)) t.cx2 = (wide_clip_x1 + dx) * s + (s - 1);
+    }
     return t;
 }
 
@@ -2440,6 +2446,14 @@ void sw_wide_set_target(int base_x) {
 
 /* Stop mirroring (offscreen draws that don't target a framebuffer). */
 void sw_wide_disable_target(void) { METAL_BATCH_SYNC(); g_wide_cur = NULL; }
+
+/* Clip mirrors to a sub-rectangle draw area of the target framebuffer. */
+void sw_wide_set_clip_x(int x0, int x1) {
+    METAL_BATCH_SYNC();
+    wide_clip_on = x0 <= x1;
+    wide_clip_x0 = x0;
+    wide_clip_x1 = x1;
+}
 
 /* Mirror a framebuffer clear: fill the full wide width over [y, y+h) of the
  * surface for base_x, so the revealed margins are clean (not stale). */

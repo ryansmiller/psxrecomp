@@ -60,6 +60,7 @@ static const GpuRenderBackend SW_BACKEND = {
     .render_wide_display           = sw_render_wide_display,
     .wide_dump_full                = sw_wide_dump_full,
     .wide_feedback_rect            = sw_wide_feedback_rect,
+    .wide_set_clip_x               = sw_wide_set_clip_x,
 };
 
 /* Supplied by gpu_gl_renderer.c; returns NULL until the GL backend is ready. */
@@ -358,6 +359,9 @@ void gr_wide_set_view(int enabled, int shift, int pad_left, int pad_right) {
 }
 void gr_wide_set_target(int base_x) {
     if (g_b->wide_set_target) g_b->wide_set_target(base_x);
+}
+void gr_wide_set_clip_x(int x0, int x1) {
+    if (g_b->wide_set_clip_x) g_b->wide_set_clip_x(x0, x1);
 }
 void gr_wide_disable_target(void) {
     if (g_b->wide_disable_target) g_b->wide_disable_target();

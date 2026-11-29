@@ -1161,6 +1161,7 @@ static int s_wide_base[WIDE_MAX_SURF] = {-1, -1, -1, -1};
 static int s_wide_w, s_wide_off;           /* native px; s_wide_w 0 = off */
 static int s_wide_cur = -1, s_wide_cur_base;
 static int s_view_enabled, s_view_shift, s_view_pad_left, s_view_pad_right;
+static int s_wide_clip_on, s_wide_clip_x0, s_wide_clip_x1;   /* VRAM columns */
 static int s_wide_suppress;                /* a full-frame overlay draws its own pass */
 static int s_wide_refused_logged;
 
@@ -1341,6 +1342,14 @@ static WideDraw *wide_push(void) {
     return d;
 }
 
+/* Narrows surface columns [*x0, *x1) to a sub-rectangle draw area. */
+static void wide_clip_columns(int *x0, int *x1) {
+    if (!s_wide_clip_on) return;
+    const int dx = wide_dx();
+    if (*x0 < s_wide_clip_x0 + dx) *x0 = s_wide_clip_x0 + dx;
+    if (*x1 > s_wide_clip_x1 + 1 + dx) *x1 = s_wide_clip_x1 + 1 + dx;
+}
+
 /* Queues the primitive's mirror into the current wide surface. */
 static void wide_mirror(const MetalVtx *v, int n, int line, const int b[4], int kind) {
     if (s_wide_cur < 0 || s_wide_suppress || n > 6) return;
@@ -1353,7 +1362,8 @@ static void wide_mirror(const MetalVtx *v, int n, int line, const int b[4], int 
     }
     int y0, y1;
     if (!wide_rows(&y0, &y1) || b[1] > y1 || b[3] < y0) return;
-    const int x0 = s_view_pad_left, x1 = W - s_view_pad_right;
+    int x0 = s_view_pad_left, x1 = W - s_view_pad_right;
+    wide_clip_columns(&x0, &x1);
     if (x1 <= x0) return;
     float scale, center;
     wide_bd_scale(gate, &scale, &center);
@@ -1388,7 +1398,10 @@ static void wide_flat_rect(int wx, int y, int ww, int h, uint16_t c) {
     }
     d->n = 6;
     d->line = 0;
-    d->sc = (MTLScissorRect){0, (NSUInteger)y0 * S, (NSUInteger)W * S,
+    int cx0 = 0, cx1 = W;
+    wide_clip_columns(&cx0, &cx1);
+    if (cx1 <= cx0) { s_wq_n--; return; }
+    d->sc = (MTLScissorRect){(NSUInteger)cx0 * S, (NSUInteger)y0 * S, (NSUInteger)(cx1 - cx0) * S,
                              (NSUInteger)(y1 - y0 + 1) * S};
     d->u = (MetalU){0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode, 0,
                     0.0f, 0.0f, (float)W / 2.0f, 1.0f, 0.0f};
@@ -1965,6 +1978,13 @@ static void mb_wide_set_target(int base_x) {
 
 static void mb_wide_disable_target(void) { s_wide_cur = -1; }
 
+/* Queued mirrors carry their own scissor, so no flush is needed. */
+static void mb_wide_set_clip_x(int x0, int x1) {
+    s_wide_clip_on = x0 <= x1;
+    s_wide_clip_x0 = x0;
+    s_wide_clip_x1 = x1;
+}
+
 /* Clamps native rows [y, y + h) to surface rows [*y0, *y1). */
 static int wide_surface_rows(int y, int h, int *y0, int *y1) {
     const int S = s_scale, H = VRAM_H * S;
@@ -2129,6 +2149,7 @@ static const GpuRenderBackend k_metal = {
     .wide_feedback_rect = mb_wide_feedback_rect,
     .render_wide_display = mb_render_wide_display,
     .wide_dump_full = mb_wide_dump_full,
+    .wide_set_clip_x = mb_wide_set_clip_x,
 };
 
 const GpuRenderBackend *metal_backend_get(void) {

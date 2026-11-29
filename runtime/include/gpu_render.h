@@ -150,6 +150,10 @@ void gr_wide_configure(int wide_w, int offset);
  * different origins. Backends must flush queued draws before changing this. */
 void gr_wide_set_view(int enabled, int shift, int pad_left, int pad_right);
 void gr_wide_set_target(int base_x);
+/* Clip the current target's mirrors to VRAM columns x0..x1 (inclusive), the
+ * draw area of a window or panel drawn inside a framebuffer; x0 > x1 clears it.
+ * Applies to draws after the call, translated like the draws themselves. */
+void gr_wide_set_clip_x(int x0, int x1);
 void gr_wide_disable_target(void);
 void gr_wide_clear(int base_x, int y, int h, uint16_t color);
 /* sides: bit 0 = left synthetic margin, bit 1 = right. */
@@ -259,6 +263,8 @@ typedef struct GpuRenderBackend {
                                int raw, int semi);
     /* Appended: gr_display_mode_changed. NULL = nothing to hand over. */
     void (*display_mode_changed)(void);
+    /* Appended: gr_wide_set_clip_x. NULL = mirrors are not clipped in X. */
+    void (*wide_set_clip_x)(int x0, int x1);
 } GpuRenderBackend;
 
 enum { GR_HD_NOTE_INVALIDATE = 0, GR_HD_NOTE_TRACK_UPLOAD = 1,

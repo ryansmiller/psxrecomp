@@ -4310,6 +4310,7 @@ static void ws_nw_sync_target(void) {
         gr_wide_disable_target(); return;
     }
     gr_wide_configure(ws_nw_present_width(), ws_nw_offset());
+    gr_wide_set_clip_x(1, 0);
     int local_base = 0;
     if (ws_local_viewport_draw_target(&local_base)) {
         gr_wide_set_target(local_base);
@@ -4322,8 +4323,21 @@ static void ws_nw_sync_target(void) {
         return;
     }
     uint32_t base = draw_area_left;
-    if (ws_is_fb_base(base)) gr_wide_set_target((int)base);
-    else                     gr_wide_disable_target();
+    if (ws_is_fb_base(base)) { gr_wide_set_target((int)base); return; }
+    /* A draw area inside a framebuffer (a window or panel clipped to its own
+     * rectangle, e.g. FF7's SysMenuSetDrawenv) still draws into that buffer:
+     * mirror it there, clipped to the same columns, so the wide image matches
+     * the 4:3 frame even when the centre is composed from mirrors. */
+    const int32_t width = ws_disp_w();
+    for (int i = 0; i < ws_fb_n; i++) {
+        const uint32_t fb = ws_fb_base[i];
+        if (width > 0 && draw_area_left > fb && draw_area_right < fb + (uint32_t)width) {
+            gr_wide_set_target((int)fb);
+            gr_wide_set_clip_x((int)draw_area_left, (int)draw_area_right);
+            return;
+        }
+    }
+    gr_wide_disable_target();
 }
 
 static void ws_clear_all_reveal_margins(void) {

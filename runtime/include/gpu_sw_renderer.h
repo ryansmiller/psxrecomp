@@ -155,6 +155,7 @@ int  sw_render_wide_display(uint32_t* out_pixels, int out_pitch, int base_x,
                             int disp_y, int disp_h);
 int  sw_wide_dump_full(uint32_t* out, int cap_pixels, int* ow, int* oh, int base_x);
 int  sw_wide_width(void);
+void sw_wide_set_clip_x(int x0, int x1);
 
 #ifdef __cplusplus
 }
