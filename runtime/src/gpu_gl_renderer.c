@@ -508,7 +508,7 @@ enum {
     RTH_WIDE_RECOVERY, RTH_INTERP_SUSPENDED, RTH_PRESENT_VRAM,
     RTH_PRESENT_WIDE, RTH_STATE, RTH_PEEK, RTH_RING_CAPTURE, RTH_DYN_STEP,
     RTH_FRAME, RTH_FG_SRC, RTH_DEPTH, RTH_HD_NOTE, RTH_DITHER, RTH_WIDE_FEEDBACK,
-    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY
+    RTH_PRESENTATION_CAPTURE, RTH_VRAM_SYNC_COPY, RTH_WIDE_RESAMPLE
 };
 /* GP0(A0) whose payload gpu.c is still streaming into its array (the
  * facade's vram_upload_open, emulation thread), tracked whatever the HD
@@ -1801,7 +1801,9 @@ static const char *PRESENT_FS =
  * VRAM grid (v_npos is the fragment's native position), so guest-visible
  * VRAM is the same at every internal scale; 2 = elective finer pattern per
  * internal-resolution pixel; 0 = off (true colour). The result is written
- * in the surface's colour basis (u_accurate). */
+ * in the surface's colour basis (u_accurate). As in Metal, allow
+ * 1/4096 of an RGB byte for interpolation and modulation roundoff at
+ * an exact 5-bit threshold. The conversion still truncates. */
 #define PSX_DITHER_GLSL \
     "uniform int u_dither;\n" \
     "uniform int u_accurate;  /* [video] accurate_blending: VRAM in the k*8/255 basis */\n" \
@@ -1810,7 +1812,7 @@ static const char *PRESENT_FS =
     "  ivec2 p = (u_dither == 2 ? ivec2(gl_FragCoord.xy) : ivec2(floor(npos))) & 3;\n" \
     "  const float m[16] = float[16](-4.0,0.0,-3.0,1.0, 2.0,-2.0,3.0,-1.0,\n" \
     "                                -3.0,1.0,-4.0,0.0, 3.0,-1.0,2.0,-2.0);\n" \
-    "  vec3 k = clamp(floor((c * 255.0 + m[p.y * 4 + p.x]) / 8.0), 0.0, 31.0);\n" \
+    "  vec3 k = clamp(floor((c * 255.0 + m[p.y * 4 + p.x] + 1.0 / 4096.0) / 8.0), 0.0, 31.0);\n" \
     "  return u_accurate != 0 ? k * (8.0 / 255.0) : k / 31.0;   /* the surface's basis */\n" \
     "}\n"
 static const char *GEO_VS =
@@ -4879,6 +4881,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
     /* PS1 dithering: texture-modulated polygons only (never raw texels or
      * rectangles), while E1 bit 9 is set. */
     const int dither_tex = s_dither_mode && s_dither_bit && !rawtex && !s_prim_rect;
+    const int skip_modulation = rawtex || (dither_tex && gr_texture_modulation_is_neutral(col));
     // Mode 2 needs proven world geometry. Sprites, HUD and untracked packets
     // retain point sampling; their cutout pixels must stay sharp.
     const int untracked=(lim && !s_projected_uv_valid) || (!s_pc_valid && !s_pq_valid);
@@ -4918,7 +4921,12 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
                                         semi >= 0, &hd)) {
             hd_tex = hd_gl_texture(&hd);
             if (!hd_tex) hd.alpha_mode = 0;
-            else gpu_hd_textures_note_applied();
+            else {
+                gpu_hd_textures_note_applied();
+#ifdef PSX_FIELD_PARITY_TRACE
+                gpu_hd_textures_trace_applied(hd.cache_key);
+#endif
+            }
         }
     }
     mark_prim_dirty(xs, ys, 3, 1 /* textured */);
@@ -4985,7 +4993,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
             vp[4] = col[i*3+0];     vp[5] = col[i*3+1];     vp[6] = col[i*3+2];   vp[7] = 1.0f;
             vp[8]  = (float)base_x;  vp[9]  = (float)base_y;        /* a_tpage  */
             vp[10] = (float)clut_x;  vp[11] = (float)clut_y;        /* a_clut   */
-            vp[12] = (float)depth;   vp[13] = (float)rawtex;        /* a_depth, a_raw */
+            vp[12] = (float)depth;   vp[13] = (float)skip_modulation;        /* a_depth, a_raw */
             vp[14] = (float)lim[0];  vp[15] = (float)lim[1];        /* a_limits */
             vp[16] = (float)lim[2];  vp[17] = (float)lim[3];
             vp[18] = (semi >= 0 ? (float)(semi + 1) : 0.0f)          /* a_semi code */
@@ -5645,26 +5653,8 @@ static int depth24_is_fb_transfer(int x, int y, int w, int h) {
     if (!ctx_depth24() || w <= 0 || h <= 0) return 0;
     GpuDisplayInfo di;
     gpu_get_display_info(&di);
-    int fb_w = (int)((di.width * 3u + 1u) / 2u); /* RGB W → halfwords */
-    int fb_h = (int)di.height;
-    if (fb_w < 8) fb_w = 8;
-    if (fb_h < 1) fb_h = 1;
-    /* Classic VRAM texture pages. The area heuristic below treats 256×256 as
-     * "half of a 320-wide RGB888 FB" (480×240/2) and would skip staging them
-     * during FMV — TM4 post-intro loading text then samples an empty FBO. */
-    if (w <= 256 && h <= 256) return 0;
-    /* Must target the CRTC scanout band (halfword coords). */
-    {
-        int dx = (int)(di.display_x & 1023u);
-        int dy = (int)(di.display_y & 511u);
-        int x0 = x & (VRAM_W - 1), y0 = y & (VRAM_H - 1);
-        if (x0 + w <= dx || x0 >= dx + fb_w || y0 + h <= dy || y0 >= dy + fb_h)
-            return 0;
-    }
-    /* MotK: 768×128 class blits; allow slack. */
-    if (h >= fb_h - 8 && h <= fb_h + 16 && w >= (fb_w * 3) / 4) return 1;
-    if ((int64_t)w * (int64_t)h >= ((int64_t)fb_w * fb_h) / 2) return 1;
-    return 0;
+    return psx_depth24_is_movie_upload((int)(di.display_x & 1023u), (int)(di.display_y & 511u),
+                                       (int)di.width, (int)di.height, x, y, w, h);
 }
 
 /* Remember only the depth24 scanout band for clear-on-leave. Used after a
@@ -7455,6 +7445,134 @@ static void glb_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x
     p_glUseProgram(0);
     p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
     wst_add(wide_index(g_wide_cur), dl, dst_y, dl + w, dst_y + h);
+}
+
+/* gr_wide_resample: rows [dst_y0, dst_y1) of one wide surface redrawn as an
+ * affine resample of rows [src_y0, src_y1) of the same surface, as Metal's
+ * wide_resample kernel. GL cannot sample the surface it renders to, so the
+ * source rows are first copied to a scratch texture. Texels and blending as
+ * the feedback copy, with no transparent texel (the source is a framebuffer
+ * image); a source position outside the source rect takes its nearest edge
+ * pixel. */
+static const char RS_FS[] =
+    "out vec4 frag;\n"
+    "uniform sampler2D u_src;   /* copy of the source rect */\n"
+    "uniform vec3 u_mu;         /* surface px: u = dot(u_mu, (x, y, 1)) */\n"
+    "uniform vec3 u_mv;\n"
+    "uniform ivec4 u_srect;     /* source rect, surface px: x0, y0, x1, y1 */\n"
+    "uniform vec3 u_mod;\n"
+    "uniform int u_raw;\n"
+    "uniform int u_accurate;\n"
+    "void main(){\n"
+    "  vec3 p = vec3(gl_FragCoord.xy, 1.0);\n"
+    "#if __VERSION__ >= 400\n"
+    "  vec2 xy = fma(vec2(u_mu.x, u_mv.x), vec2(p.x),\n"
+    "                fma(vec2(u_mu.y, u_mv.y), vec2(p.y), vec2(u_mu.z, u_mv.z)));\n"
+    "#else\n"
+    "  vec2 xy = vec2(dot(u_mu, p), dot(u_mv, p));\n"
+    "#endif\n"
+    "  ivec2 s = ivec2(floor(xy));\n"
+    "  s = clamp(s, u_srect.xy, u_srect.zw - 1);\n"
+    "  vec4 c = texelFetch(u_src, s - u_srect.xy, 0);\n"
+    "  vec3 k = floor(floor(c.rgb * 255.0 + 0.5) / 8.0);\n"
+    "  vec3 rgb = u_accurate != 0 ? k * (8.0 / 255.0) : k / 31.0;\n"
+    "  if (u_raw == 0) rgb = clamp(rgb * u_mod / 255.0 * 2.0, 0.0, 1.0);\n"
+    "  frag = vec4(rgb, 1.0);\n"
+    "}\n";
+static GLuint s_rs_prog = 0, s_rs_tex = 0;
+static int    s_rs_tex_w = 0, s_rs_tex_h = 0;
+static GLint  s_rs_uRect, s_rs_uSize, s_rs_uSrc, s_rs_uMu, s_rs_uMv, s_rs_uSrect,
+              s_rs_uMod, s_rs_uRaw, s_rs_uAccurate;
+
+static int rs_prog_ready(void) {
+    if (s_rs_prog) return 1;
+    /* Match Metal's fused order before flooring at texel boundaries. Keep
+     * the original fragment shader math available on OpenGL 3.3 contexts. */
+    const char *version = (const char *)glGetString(GL_VERSION);
+    int major = 0;
+    if (version) (void)sscanf(version, "%d", &major);
+    char fragment[sizeof RS_FS + sizeof "#version 400\n"];
+    snprintf(fragment, sizeof fragment, "#version %d\n%s", major >= 4 ? 400 : 330, RS_FS);
+    s_rs_prog = build_program(FB_VS, fragment);
+    if (!s_rs_prog) return 0;
+    s_rs_uRect     = p_glGetUniformLocation(s_rs_prog, "u_rect");
+    s_rs_uSize     = p_glGetUniformLocation(s_rs_prog, "u_size");
+    s_rs_uSrc      = p_glGetUniformLocation(s_rs_prog, "u_src");
+    s_rs_uMu       = p_glGetUniformLocation(s_rs_prog, "u_mu");
+    s_rs_uMv       = p_glGetUniformLocation(s_rs_prog, "u_mv");
+    s_rs_uSrect    = p_glGetUniformLocation(s_rs_prog, "u_srect");
+    s_rs_uMod      = p_glGetUniformLocation(s_rs_prog, "u_mod");
+    s_rs_uRaw      = p_glGetUniformLocation(s_rs_prog, "u_raw");
+    s_rs_uAccurate = p_glGetUniformLocation(s_rs_prog, "u_accurate");
+    return 1;
+}
+
+static void glb_wide_resample(int base_x, const float m[6], int src_y0, int src_y1,
+                              int dst_y0, int dst_y1, int r, int g, int b, int raw, int semi) {
+    if (!s_raster_ok || !m || g_wide_w <= 0) return;
+    if (src_y0 < 0) src_y0 = 0;
+    if (dst_y0 < 0) dst_y0 = 0;
+    if (src_y1 > VRAM_H) src_y1 = VRAM_H;
+    if (dst_y1 > VRAM_H) dst_y1 = VRAM_H;
+    if (src_y1 <= src_y0 || dst_y1 <= dst_y0 || (src_y0 < dst_y1 && dst_y0 < src_y1)) return;
+    const int x0 = view_pad_left, x1 = g_wide_w - view_pad_right;
+    if (x1 <= x0) return;
+    flush_flat_batch();
+    flush_tex_batch();
+    hiw_flush_queue();   /* queued mirrors land in the surface first */
+    const int si = wide_index_existing(base_x);
+    if (si < 0 || !rs_prog_ready()) return;
+    const int S = s_out_scale;
+    const int sw = (x1 - x0) * S, sh = (src_y1 - src_y0) * S;
+    /* Source rows -> scratch (FBO row = VRAM y * S, as the mirrors draw). */
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    if (!s_rs_tex || s_rs_tex_w < sw || s_rs_tex_h < sh) {
+        if (!s_rs_tex) glGenTextures(1, &s_rs_tex);
+        glBindTexture(GL_TEXTURE_2D, s_rs_tex);
+        const int tw = sw > s_rs_tex_w ? sw : s_rs_tex_w;
+        const int th = sh > s_rs_tex_h ? sh : s_rs_tex_h;
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        s_rs_tex_w = tw; s_rs_tex_h = th;
+    } else {
+        glBindTexture(GL_TEXTURE_2D, s_rs_tex);
+    }
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, s_wide_fbo[si]);
+    glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, x0 * S, src_y0 * S, sw, sh);
+    p_glBindFramebuffer(PSXGL_READ_FRAMEBUFFER, 0);
+    /* Surface column = VRAM x + dx. In surface pixels p (centres), the source
+     * pixel is S * (M (p / S - dx) + dx) per axis (mb_wide_resample). */
+    const double dx = (double)(g_wide_off + view_shift - base_x);
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_wide_fbo[si]);
+    glViewport(0, 0, g_wide_w * S, VRAM_H * S);
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x0 * S, dst_y0 * S, sw, (dst_y1 - dst_y0) * S);
+    glDisable(GL_STENCIL_TEST);
+    p_glUseProgram(s_rs_prog);
+    p_glBindVertexArray(s_empty_vao);
+    p_glUniform1i(s_rs_uSrc, 0);
+    p_glUniform4f(s_rs_uRect, (float)x0, (float)dst_y0, (float)x1, (float)dst_y1);
+    p_glUniform2f(s_rs_uSize, (float)g_wide_w, (float)VRAM_H);
+    p_glUniform3f(s_rs_uMu, m[0], m[1], (float)(S * (m[2] + dx - m[0] * dx)));
+    p_glUniform3f(s_rs_uMv, m[3], m[4], (float)(S * (m[5] - m[3] * dx)));
+    p_glUniform4i(s_rs_uSrect, x0 * S, src_y0 * S, x1 * S, src_y1 * S);
+    p_glUniform3f(s_rs_uMod, (float)r, (float)g, (float)b);
+    p_glUniform1i(s_rs_uRaw, raw);
+    p_glUniform1i(s_rs_uAccurate, s_accurate_blend);
+    if (semi >= 0) apply_psx_blend(semi);
+    else glDisable(GL_BLEND);
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glDisable(GL_BLEND);
+    p_glBlendEquationSeparate(PSXGL_FUNC_ADD, PSXGL_FUNC_ADD);
+    glDisable(GL_SCISSOR_TEST);
+    p_glBindVertexArray(0);
+    p_glUseProgram(0);
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+    wst_add(si, x0, dst_y0, x1, dst_y1);
 }
 
 /* Present source: read the wide FBO for the displayed buffer (base_x) into the
@@ -10759,6 +10877,7 @@ static const GpuRenderBackend GL_BACKEND = {
     .set_depth_triangle = glb_set_depth_triangle,
     .wide_feedback_rect = glb_wide_feedback_rect,
     .display_mode_changed = depth24_upload_policy,
+    .wide_resample = glb_wide_resample,
 };
 
 /* ==== Render thread: recording, replay, hand-off ===========================
@@ -11421,6 +11540,18 @@ static void rtb_wide_feedback_rect(int src_base, int src_x, int src_y, int dst_x
     }
     glb_wide_feedback_rect(src_base, src_x, src_y, dst_x, dst_y, w, h, r, g, b, raw, semi);
 }
+static void rtb_wide_resample(int base_x, const float m[6], int src_y0, int src_y1,
+                              int dst_y0, int dst_y1, int r, int g, int b, int raw, int semi) {
+    if (rth_record_mode()) {
+        if (!m) return;
+        int32_t mb[6];
+        memcpy(mb, m, sizeof mb);   /* the map's float bits travel as ints */
+        RTH_REC(RTH_WIDE_RESAMPLE, 0, base_x, mb[0], mb[1], mb[2], mb[3], mb[4], mb[5],
+                src_y0, src_y1, dst_y0, dst_y1, r, g, b, raw, semi);
+        return;
+    }
+    glb_wide_resample(base_x, m, src_y0, src_y1, dst_y0, dst_y1, r, g, b, raw, semi);
+}
 static int rtb_render_wide_display(uint32_t *out, int pitch, int base_x, int disp_y, int disp_h) {
     GL_RT_SYNC("render_wide_display");
     return glb_render_wide_display(out, pitch, base_x, disp_y, disp_h);
@@ -11471,6 +11602,7 @@ static const GpuRenderBackend GL_RT_BACKEND = {
     .vram_upload_open = rtb_vram_upload_open,
     .wide_feedback_rect = rtb_wide_feedback_rect,
     .display_mode_changed = rtb_display_mode_changed,
+    .wide_resample = rtb_wide_resample,
 };
 
 /* ---- replay (render thread) ---------------------------------------------- */
@@ -11549,6 +11681,12 @@ static void gl_rth_exec(void *user, const RtCmd *c, const void *payload) {
         glb_wide_feedback_rect(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9],
                                v[10], v[11]);
         break;
+    case RTH_WIDE_RESAMPLE: {
+        float m[6];
+        memcpy(m, v + 1, sizeof m);
+        glb_wide_resample(v[0], m, v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+        break;
+    }
     case RTH_PROJ_TRI: {
         PSXProjectedVertex vx[3];
         memcpy(vx, payload, sizeof vx);

@@ -429,6 +429,7 @@ void gr_get_draw_area(int *x1, int *y1, int *x2, int *y2) {
     if (y2) *y2 = (int)draw_area_bottom;
 }
 void gr_set_draw_offset(int x, int y) { (void)x; (void)y; }
+void gr_batch_sync(void) {}
 int gr_wide_supported(void) { return 1; }
 void gr_wide_configure(int wide_w, int offset) { (void)wide_w; (void)offset; }
 static struct { int enabled, shift, left, right; } fixture_wide_view;
@@ -439,6 +440,7 @@ void gr_wide_set_view(int enabled, int shift, int left, int right) {
     fixture_wide_view.right = right;
 }
 void gr_wide_set_target(int base_x) { (void)base_x; }
+void gr_wide_set_clip_x(int x0, int x1) { (void)x0; (void)x1; }
 void gr_wide_disable_target(void) {}
 void gr_wide_clear(int base_x, int y, int h, uint16_t color) {
     (void)base_x; (void)y; (void)h; (void)color;

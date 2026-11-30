@@ -4,11 +4,68 @@
 #define PSXRECOMP_DISPLAY_SCANOUT_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 /* PAL active video is 288 lines per field and 576 rows when the interlaced
  * display bit is set. CPU presentation buffers must preserve that full
  * canvas even though PS1 VRAM itself remains 512 rows and wraps on access. */
 #define PSX_DISPLAY_PRESENT_MAX_HEIGHT 576u
+
+/* Packed RGB scanout after the CRTC and upload-span policy have resolved
+ * the visible area. The row mask is indexed by physical VRAM row. */
+typedef struct {
+    uint32_t x, y, width, height;
+    uint32_t origin_y, rows, skip_y, visible_width;
+    uint8_t row_mask[512 / 8];
+} PsxDepth24Frame;
+
+static inline void psx_depth24_unpack_row(const uint16_t *row, uint32_t word_x,
+                                          uint32_t *out, uint32_t count)
+{
+    const uint32_t base = (word_x & 1023u) * 2u;
+    uint32_t valid = base <= 2045u ? (2045u - base) / 3u + 1u : 0u;
+    if (valid > count) valid = count;
+    uint32_t x = 0;
+    for (; x < valid; ++x) {
+        const uint32_t b = base + x * 3u;
+        const uint8_t r = (uint8_t)(row[b / 2u] >> ((b & 1u) * 8u));
+        const uint8_t g = (uint8_t)(row[(b + 1u) / 2u] >> (((b + 1u) & 1u) * 8u));
+        const uint8_t blue = (uint8_t)(row[(b + 2u) / 2u] >> (((b + 2u) & 1u) * 8u));
+        out[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | blue;
+    }
+    for (; x < count; ++x) out[x] = 0xFF000000u;
+}
+
+static inline void psx_depth24_render_frame(const uint16_t *vram,
+                                            const PsxDepth24Frame *frame,
+                                            uint32_t *out)
+{
+    const size_t count = (size_t)frame->width * frame->height;
+    for (size_t i = 0; i < count; ++i) out[i] = 0xFF000000u;
+    for (uint32_t row = 0; row < frame->rows; ++row) {
+        const uint32_t y = (frame->y + frame->skip_y + row) & 511u;
+        if (frame->row_mask[y / 8u] & (1u << (y & 7u)))
+            psx_depth24_unpack_row(vram + y * 1024u, frame->x,
+                                   out + (size_t)(frame->origin_y + row) * frame->width,
+                                   frame->visible_width);
+    }
+}
+
+/* A movie A0 transfer targets the current RGB888 band in halfword
+ * coordinates. Usual texture pages must still go to the 15-bit surface. */
+static inline int psx_depth24_is_movie_upload(int dx, int dy, int width, int height,
+                                             int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0 || (w <= 256 && h <= 256)) return 0;
+    int words = (width * 3 + 1) / 2;
+    if (words < 8) words = 8;
+    if (height < 1) height = 1;
+    x &= 1023; y &= 511;
+    if (x + w <= dx || x >= dx + words || y + h <= dy || y >= dy + height)
+        return 0;
+    return (h >= height - 8 && h <= height + 16 && w >= words * 3 / 4) ||
+           (int64_t)w * h >= (int64_t)words * height / 2;
+}
 
 typedef struct {
     uint32_t canvas_height;

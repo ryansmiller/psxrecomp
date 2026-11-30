@@ -23,6 +23,8 @@
 
 #include "psx_metal_timing.h"
 #include "gpu_metal_renderer.h"
+#include "gpu.h"
+#include "gpu_hd_textures.h"
 #include "gpu_sw_renderer.h"
 #include "crash_trace.h"
 #include "gpu_vram_dirty.h"
@@ -130,7 +132,11 @@ static NSString *const k_source =
     "    if (g.x >= uint(o.w) * S || g.y >= uint(o.h) * S) return;\n"
     "    uint2 p = uint2((uint(o.x) * S + g.x) % hr.get_width(), (uint(o.y) * S + g.y) % hr.get_height());\n"
     "    float4 c = hr.read(p);\n"
-    "    uint r = uint(rint(c.r * 255.0)) >> 3, gg = uint(rint(c.g * 255.0)) >> 3;\n"
+    "    if (o.flags & 2u) {\n"
+    "        uint3 rgb = uint3(rint(c.rgb * 255.0));\n"
+    "        out[g.y * uint(o.w) * S + g.x] = 0xFF000000u | (rgb.r << 16) | (rgb.g << 8) | rgb.b;\n"
+    "        return;\n"
+    "    }\n"    "    uint r = uint(rint(c.r * 255.0)) >> 3, gg = uint(rint(c.g * 255.0)) >> 3;\n"
     "    uint b = uint(rint(c.b * 255.0)) >> 3;\n"
     "    r = (r << 3) | (r >> 2); gg = (gg << 3) | (gg >> 2); b = (b << 3) | (b >> 2);\n"
     "    out[g.y * uint(o.w) * S + g.x] = 0xFF000000u | (r << 16) | (gg << 8) | b;\n"
@@ -149,7 +155,7 @@ static NSString *const k_source =
     "    }\n"
     "    uint2 p = uint2((uint(o.x) * S + g.x) % hr.get_width(), (uint(o.y) * S + g.y) % hr.get_height());\n"
     "    float4 c = hr.read(p);\n"
-    "    uint r = uint(rint(c.r * 255.0)) >> 3, gg = uint(rint(c.g * 255.0)) >> 3;\n"
+    "    if (o.flags & 2u) { out.write(float4(c.rgb, 1.0), g); return; }\n"    "    uint r = uint(rint(c.r * 255.0)) >> 3, gg = uint(rint(c.g * 255.0)) >> 3;\n"
     "    uint b = uint(rint(c.b * 255.0)) >> 3;\n"
     "    r = (r << 3) | (r >> 2); gg = (gg << 3) | (gg >> 2); b = (b << 3) | (b >> 2);\n"
     "    out.write(float4(float(r), float(gg), float(b), 255.0) / 255.0, g);\n"
@@ -189,7 +195,7 @@ static NSString *const k_source =
     "        float2 uv = clamp(p.origin + (float2(g) + 0.5) * fp, lo, hi) * rcp;\n"
     "        c = (p.flags & 4u) ? hr.sample(nearest, uv, level(0.0)) : hr.sample(sm, uv, level(0.0));\n"
     "    }\n"
-    "    out.write(float4(min(c.rgb * (255.0 / 248.0), 1.0), 1.0), g);\n"
+    "    out.write(float4((p.flags & 2u) ? c.rgb : min(c.rgb * (255.0 / 248.0), 1.0), 1.0), g);\n"
     "}\n"
     /* FXAA ([video] antialiasing_mode) on the presented image, ported from
      * postfx_chain.c's FXAA_FS; quality 1 is fxaa_hq. */
@@ -319,14 +325,17 @@ static NSString *const k_source =
      * texel (the source is a framebuffer image). A source position outside
      * the source rect takes its nearest edge pixel, so destination corners a
      * rotated map leaves uncovered smear the edge instead of keeping stale
-     * pixels. */
+     * pixels. Use the same nested fused operations as the OpenGL shader:
+     * flooring a coordinate rounded on the other side of an integer picks
+     * a different texel, and the next frame feeds that difference back. */
     "struct RsOp { float a, b, c, d, e, f; int x, y, w, h, sx0, sy0, sx1, sy1; uint color, flags; };\n"
     "kernel void wide_resample(texture2d<float, access::read_write> t [[texture(0)]],\n"
     "                          constant RsOp &o [[buffer(1)]], uint2 g [[thread_position_in_grid]]) {\n"
     "    if (g.x >= uint(o.w) || g.y >= uint(o.h)) return;\n"
     "    uint2 d = uint2(uint(o.x) + g.x, uint(o.y) + g.y);\n"
     "    float px = float(d.x) + 0.5, py = float(d.y) + 0.5;\n"
-    "    int sx = int(floor(o.a * px + o.b * py + o.c)), sy = int(floor(o.d * px + o.e * py + o.f));\n"
+    "    int sx = int(floor(fma(o.a, px, fma(o.b, py, o.c))));\n"
+    "    int sy = int(floor(fma(o.d, px, fma(o.e, py, o.f))));\n"
     "    sx = clamp(sx, o.sx0, o.sx1 - 1);\n"
     "    sy = clamp(sy, o.sy0, o.sy1 - 1);\n"
     "    float3 rgb = t.read(uint2(uint(sx), uint(sy))).rgb;\n"
@@ -351,7 +360,7 @@ static NSString *const k_source =
      * the mask check read the destination in the shader (Apple GPUs keep
      * per-pixel submission order), so every mode is one pass. */
     "struct Vtx { float2 pos, uv; float4 col; uint flags, page, clut, twin; int4 lim; float sz; };\n"
-    "struct U { float shift; uint scale, dither, depth_only; float zbias, xoff, xhalf, xscale, xcenter; };\n"
+    "struct U { float shift; uint scale, dither, depth_only; float zbias, xoff, xhalf, xscale, xcenter; int hd_mode; float hd_u, hd_v, hd_w, hd_h; };\n"
     "struct VOut {\n"
     "    float4 position [[position]];\n"
     "    float2 uv [[center_no_perspective]];\n"
@@ -456,10 +465,11 @@ static NSString *const k_source =
     "    float a = clamp((l.x + l.y - 1.5) / w + 0.5, 0.0, 1.0);\n"
     "    return mix(col5(E), col5(px), a);\n"
     "}\n"
-    /* Flags: 1 textured, 2 raw texture, 4..8 depth, 16 dithered, 32..128
+    /* Flags: 1 textured, 2 skip modulation, 4..8 depth, 16 dithered, 32..128
      * semi mode + 1 (0 = opaque), 256 set mask, 512 check mask, 4096 perspective UVs. */
     "fragment float4 draw_fs(VOut in [[stage_in]], float4 dst [[color(0)]],\n"
-    "                        const device ushort *raw [[buffer(0)]], constant U &u [[buffer(1)]]) {\n"
+    "                        const device ushort *raw [[buffer(0)]], constant U &u [[buffer(1)]],\n"
+    "                        texture2d<float> replacement [[texture(0)]]) {\n"
     "    uint f = in.flags;\n"
     "    float2 uv = (f & 4096u) ? in.uv_perspective : in.uv;\n"
     "    float2 ddx = dfdx(uv), ddy = -dfdy(uv);\n"
@@ -468,7 +478,36 @@ static NSString *const k_source =
     "    float3 rgb = colour; uint stp = 0u;\n"
     "    if (f & 1u) {\n"
     "        uint fm = (f >> 10) & 3u;   /* 0 nearest, 1 bilinear, 2 stable, 3 xBR */\n"
-    "        if (fm == 3u) {\n"
+    "        if (u.hd_mode != 0) {\n"
+    "            float2 sz = float2(replacement.get_width(), replacement.get_height());\n"
+    "            float2 footprint = float2(u.hd_w, u.hd_h), origin = float2(u.hd_u, u.hd_v);\n"
+    "            int2 page = int2(floor(uv)) & 255; float2 fraction = fract(uv);\n"
+    "            int4 tw = int4(in.twin & 31u, (in.twin >> 5) & 31u, (in.twin >> 10) & 31u, (in.twin >> 15) & 31u);\n"
+    "            if ((tw.x | tw.y) != 0) page = (page & ~(tw.xy * 8)) | ((tw.zw & tw.xy) * 8);\n"
+    "            else {\n"
+    "                int2 q = clamp(page, in.lim.xy, in.lim.zw);\n"
+    "                fraction = select(select(fraction, float2(0.999), q < page), float2(0.0), q > page);\n"
+    "                page = q;\n"
+    "            }\n"
+    "            float2 t = (float2(page) + fraction - origin) / footprint;\n"
+    "            float4 hd;\n"
+    "            if (fm != 0u && (tw.x | tw.y) == 0 && all(uv >= 0.0) && all(uv < 256.0)) {\n"
+    "                constexpr sampler linear(coord::normalized, filter::linear, mip_filter::linear, address::clamp_to_edge);\n"
+    "                float2 lo = (float2(in.lim.xy) - origin) / footprint + 0.5 / sz;\n"
+    "                float2 hi = (float2(in.lim.zw + 1) - origin) / footprint - 0.5 / sz;\n"
+    "                float2 at = clamp((uv - origin) / footprint, lo, max(lo, hi));\n"
+    "                hd = replacement.sample(linear, at, gradient2d(ddx / footprint, ddy / footprint));\n"
+    "            } else {\n"
+    "                hd = replacement.read(uint2(clamp(floor(t * sz), 0.0, sz - 1.0)));\n"
+    "            }\n"
+    "            rgb = hd.rgb;\n"
+    "            if (u.hd_mode == 2) { if (hd.a < 128.0 / 255.0) discard_fragment(); }\n"
+    "            else if (u.hd_mode == 4) { if (hd.a == 0.0) discard_fragment(); stp = hd.a < 1.0; }\n"
+    "            else {\n"
+    "                stp = hd.a <= 242.0 / 255.0;\n"
+    "                if (all(hd == 0.0) || (!stp && all(hd.rgb == 0.0))) discard_fragment();\n"
+    "            }\n"
+    "        } else if (fm == 3u) {\n"
     "            int t = stable_texel(raw, in, int2(floor(uv)));\n"
     "            if (t == 0) discard_fragment();\n"
     "            stp = uint(t >> 15) & 1u;\n"
@@ -516,10 +555,11 @@ static NSString *const k_source =
     "        }\n"
     "        if (!(f & 2u)) rgb = clamp(rgb * colour * (255.0 / 128.0), 0.0, 1.0);\n"
     "    }\n"
+    /* Match OpenGL's sub-byte tolerance at exact 5-bit dither thresholds. */
     "    if ((f & 16u) && u.dither != 0u) {\n"
     "        const float m[16] = {-4.0,0.0,-3.0,1.0, 2.0,-2.0,3.0,-1.0, -3.0,1.0,-4.0,0.0, 3.0,-1.0,2.0,-2.0};\n"
     "        int2 p = (u.dither == 2u ? int2(in.position.xy) : int2(floor(in.npos))) & 3;\n"
-    "        rgb = clamp(floor((rgb * 255.0 + m[p.y * 4 + p.x]) / 8.0), 0.0, 31.0) * (8.0 / 255.0);\n"
+    "        rgb = clamp(floor((rgb * 255.0 + m[p.y * 4 + p.x] + 1.0 / 4096.0) / 8.0), 0.0, 31.0) * (8.0 / 255.0);\n"
     "    }\n"
     "    uint semi = (f >> 5) & 7u;\n"
     "    if (semi != 0u && (!(f & 1u) || stp != 0u)) {\n"
@@ -547,8 +587,49 @@ static id<MTLBuffer> s_raw, s_raw_scratch, s_staging, s_export_buf;
 static id<MTLCommandBuffer> s_command;
 static id<MTLCommandBuffer> s_submitted;
 static int s_upload_after_draws, s_upload_open;
+/* RGB888 bytes are visible to the CPU scanout during a movie. At the
+ * transition to 15-bit, reconstruct the movie band from native uploads
+ * made during the movie, using black where only movie bytes remain. */
+static int s_depth24;
+static int s_movie_x0, s_movie_y0, s_movie_x1, s_movie_y1;
+static uint8_t s_native_upload[VRAM_W * VRAM_H];
+
+static void reset_movie_band(void) {
+    s_movie_x0 = VRAM_W;
+    s_movie_y0 = VRAM_H;
+    s_movie_x1 = s_movie_y1 = 0;
+}
+
+static void note_movie_band(const GpuDisplayInfo *di) {
+    const int x = (int)(di->display_x & 1023u);
+    const int y = (int)(di->display_y & 511u);
+    int w = (int)((di->width * 3u + 1u) / 2u);
+    int h = (int)di->height;
+    if (w < 8) w = 8;
+    if (h < 1) h = 1;
+    if (x < s_movie_x0) s_movie_x0 = x;
+    if (y < s_movie_y0) s_movie_y0 = y;
+    if (x + w > s_movie_x1) s_movie_x1 = x + w < VRAM_W ? x + w : VRAM_W;
+    if (y + h > s_movie_y1) s_movie_y1 = y + h < VRAM_H ? y + h : VRAM_H;
+}
+
+static void note_native_upload(int x, int y, int w, int h, int native) {
+    if (w > VRAM_W) w = VRAM_W;
+    if (h > VRAM_H) h = VRAM_H;
+    x &= VRAM_W - 1;
+    const int first = w < VRAM_W - x ? w : VRAM_W - x;
+    for (int row = 0; row < h; ++row) {
+        uint8_t *marked = s_native_upload + ((y + row) & (VRAM_H - 1)) * VRAM_W;
+        memset(marked + x, native, (size_t)first);
+        if (w > first) memset(marked, native, (size_t)(w - first));
+    }
+}
 static id<MTLComputeCommandEncoder> s_encoder;
 static uint32_t s_staging_used;   /* bytes of s_staging reserved until completion */
+/* Offline field packs keep native VRAM on the CPU, as OpenGL does.
+ * Replacement colours belong to the host surfaces only. */
+static int s_field_pack;
+static id<MTLTexture> s_hd_empty;
 static uint16_t *s_vram;          /* gpu.c's array: the CPU mirror */
 static int s_scale = 1, s_ready;
 static int s_mask_set, s_mask_check;
@@ -673,10 +754,13 @@ static int device_ready(void) {
     ds.depthWriteEnabled = YES;
     s_store_depth = [s_device newDepthStencilStateWithDescriptor:ds];
     s_queue = [s_device newCommandQueue];
+    s_hd_empty = [s_device newTextureWithDescriptor:
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                            width:1 height:1 mipmapped:NO]];
     ok = s_fill && s_upload && s_gather && s_scatter && s_export && s_pack && s_export_present &&
          s_resolve_present && s_fxaa_present && s_wide_fill && s_wide_feedback && s_wide_center &&
          s_wide_resample && s_draw && s_draw_depth && s_write_depth && s_no_depth_test && s_test_depth &&
-         s_store_depth && s_queue;
+         s_store_depth && s_queue && s_hd_empty;
     return ok;
 }
 
@@ -729,6 +813,7 @@ static id<MTLComputeCommandEncoder> compute(void) {
 }
 
 static void mark_stale(int y, int h);
+static void upload_native_rows(int y, int h);
 static void dispatch_on(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineState> p,
                         const MetalOp *op, NSUInteger w, NSUInteger h);
 
@@ -736,6 +821,10 @@ static void dispatch_on(id<MTLComputeCommandEncoder> e, id<MTLComputePipelineSta
 static void pack_drawn(void) {
     if (!s_drawn) return;
     s_drawn = 0;
+    if (s_field_pack) {
+        upload_native_rows(s_drawn_y0, s_drawn_y1 - s_drawn_y0 + 1);
+        return;
+    }
     MetalOp op = {0};
     op.x = s_drawn_x0;
     op.y = s_drawn_y0;
@@ -890,6 +979,7 @@ static void dispatch(id<MTLComputePipelineState> p, const MetalOp *op, NSUIntege
 
 /* GPU wrote native rows y .. y+h-1 (wrapping); the CPU mirror lacks them. */
 static void mark_stale(int y, int h) {
+    if (s_field_pack) return;
     s_cpu_stale = 1;
     if (h >= VRAM_H) { s_stale_y0 = 0; s_stale_y1 = VRAM_H - 1; return; }
     y &= VRAM_H - 1;
@@ -900,7 +990,7 @@ static void mark_stale(int y, int h) {
 
 /* Brings the CPU mirror up to date with the GPU's native VRAM. */
 static void ensure_cpu(MetalFinishReason reason) {
-    if (!s_ready) return;
+    if (!s_ready || s_field_pack) return;
     finish_for(reason);
     if (!s_cpu_stale) return;
     const uint16_t *raw = s_raw.contents;
@@ -911,11 +1001,29 @@ static void ensure_cpu(MetalFinishReason reason) {
     s_stale_y1 = -1;
 }
 
+/* Stage the CPU-authoritative draw results before a GPU texture read.
+ * Pending wide draws still see the previous ordered native buffer. */
+static void upload_native_rows(int y, int h) {
+    const NSUInteger offset = (NSUInteger)y * VRAM_W * sizeof(uint16_t);
+    const NSUInteger size = (NSUInteger)h * VRAM_W * sizeof(uint16_t);
+    if (s_staging_used + size > STAGING_BYTES) finish_for(MetalFinishStaging);
+    memcpy((uint8_t *)s_staging.contents + s_staging_used, s_vram + y * VRAM_W, size);
+    id<MTLComputeCommandEncoder> pending = compute();
+    [pending endEncoding];
+    s_encoder = nil;
+    id<MTLBlitCommandEncoder> e = [command() blitCommandEncoder];
+    [e copyFromBuffer:s_staging sourceOffset:s_staging_used
+             toBuffer:s_raw destinationOffset:offset size:size];
+    [e endEncoding];
+    s_staging_used += (uint32_t)size;
+}
+
 /* Queues w x h pixels for the GPU at (x, y), wrapping. */
 static void queue_upload(int x, int y, int w, int h, const uint16_t *data) {
     if (!s_ready || w <= 0 || h <= 0) return;
     const size_t bytes = (size_t)w * h * sizeof(uint16_t);
     if (bytes > STAGING_BYTES) psx_fatal_halt("Metal renderer: upload larger than staging");
+    pack_drawn();
     if (s_staging_used + bytes > STAGING_BYTES) finish_for(MetalFinishStaging);
     memcpy((uint8_t *)s_staging.contents + s_staging_used, data, bytes);
     MetalOp op = {0};
@@ -941,7 +1049,8 @@ static void mb_set_scale(int scale) {
     if (scale == s_scale && s_ready) return;
     s_scale = scale;
     if (s_vram && device_ready()) {
-        ensure_cpu(MetalFinishResize);
+        if (s_field_pack) finish_for(MetalFinishResize);
+        else ensure_cpu(MetalFinishResize);
         wide_free_all();   /* gpu.c targets them again at the new scale */
         if (!allocate()) psx_fatal_halt("Metal renderer: surfaces did not allocate");
         queue_upload(0, 0, VRAM_W, VRAM_H, s_vram);
@@ -953,6 +1062,14 @@ static void mb_init(uint16_t *vram) {
     if (s_ready) metal_renderer_finish();
     s_vram = vram;
     sw_renderer_init(vram);   /* the CPU mirror's transfers and reads, at 1x */
+    const char *fields = getenv("FF7_SYW_FIELD_PACK");
+    static int field_pack_logged;
+    s_field_pack = fields && *fields && gpu_hd_textures_replacements_enabled();
+    if (s_field_pack && !field_pack_logged) {
+        fprintf(stdout, "psxrecomp: Metal SYW field backgrounds active\n");
+        field_pack_logged = 1;
+    }
+    sw_set_faithful_authority(s_field_pack);
     /* Draw state starts as sw_renderer_init leaves it. */
     s_mask_set = s_mask_check = 0;
     s_semi_en = s_semi_mode = 0;
@@ -964,6 +1081,8 @@ static void mb_init(uint16_t *vram) {
     sw_set_texture_filter(s_tex_filter != 0);
     s_precise_valid = s_perspective_valid = s_depth_valid = 0;
     s_drawn = s_upload_open = 0;
+    s_depth24 = 0;
+    reset_movie_band();
     s_cpu_stale = 0;
     s_stale_y0 = VRAM_H;
     s_stale_y1 = -1;
@@ -1050,6 +1169,7 @@ static void mb_fill_rect(int x, int y, int w, int h, uint16_t color) {
     [e setTexture:s_hr atIndex:0];
     [e setBuffer:s_raw offset:0 atIndex:0];
     dispatch(s_fill, &op, (NSUInteger)w * s_scale, (NSUInteger)h * s_scale);
+    if (s_field_pack) sw_fill_rect(x, y, w, h, color);
     mark_stale(op.y, h);
     gpu_vram_dirty_mark_rect(op.x, op.y, w, h);
 }
@@ -1096,6 +1216,7 @@ static void mb_copy_rect(int src_x, int src_y, int dst_x, int dst_y, int w, int 
     } else {
         for (int row = 0; row < h; row += VRAM_H) copy_rows(&op, row, h - row < VRAM_H ? h - row : VRAM_H);
     }
+    if (s_field_pack) sw_copy_rect(src_x, src_y, dst_x, dst_y, w, h);
     mark_stale(op.y, h);
     for (int row = 0; row < h && row < VRAM_H; ++row)
         gpu_vram_dirty_mark_row((uint32_t)((op.y + row) & (VRAM_H - 1)));
@@ -1126,11 +1247,13 @@ typedef struct {
     uint32_t scale, dither, depth_only;
     float zbias;
     float xoff, xhalf, xscale, xcenter;   /* native-wide mirror; canonical 0, 512, 1, 0 */
+    int32_t hd_mode;
+    float hd_u, hd_v, hd_w, hd_h;
 } MetalU;
-_Static_assert(sizeof(MetalU) == 36, "Metal draw uniforms");
+_Static_assert(sizeof(MetalU) == 56, "Metal draw uniforms");
 
 enum {
-    VF_TEXTURED = 1u, VF_RAW = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
+    VF_TEXTURED = 1u, VF_SKIP_MODULATION = 2u, VF_DITHER = 16u, VF_SET_MASK = 256u, VF_CHECK_MASK = 512u,
     VF_PERSPECTIVE = 4096u, VF_PERSPECTIVE_COLOUR = 8192u
 };
 
@@ -1205,10 +1328,94 @@ typedef struct {
     int surf, n, line;
     MTLScissorRect sc;
     MetalU u;
+    __unsafe_unretained id<MTLTexture> replacement;
     MetalVtx v[6];
 } WideDraw;
 static WideDraw *s_wq;
 static int s_wq_n, s_wq_cap;
+
+/* Immutable image uploads. Eviction drains queued wide draws that borrow
+ * the cache reference. Encoded command buffers retain their own textures. */
+enum { HD_CACHE_COUNT = 48, HD_CACHE_BYTES = 96 * 1024 * 1024 };
+static id<MTLTexture> s_hd_texture[HD_CACHE_COUNT];
+static uint64_t s_hd_key[HD_CACHE_COUNT], s_hd_age[HD_CACHE_COUNT], s_hd_clock, s_hd_generation;
+static NSUInteger s_hd_bytes;
+static NSUInteger s_hd_size[HD_CACHE_COUNT];
+static id<MTLTexture> s_hd_draw;
+static GpuHdTextureImage s_hd_image;
+
+static void bind_hd(id<MTLRenderCommandEncoder> e, const MetalU *u, id<MTLTexture> replacement) {
+    [e setFragmentTexture:replacement ?: s_hd_empty atIndex:0];
+    [e setFragmentBytes:u length:sizeof *u atIndex:1];
+}
+
+static void set_hd_uniforms(MetalU *u) {
+    if (!s_hd_draw) return;
+    u->hd_mode = s_hd_image.alpha_mode;
+    u->hd_u = (float)s_hd_image.origin_u;
+    u->hd_v = (float)s_hd_image.origin_v;
+    u->hd_w = (float)s_hd_image.source_width;
+    u->hd_h = (float)s_hd_image.source_height;
+}
+
+static id<MTLTexture> hd_texture(const GpuHdTextureImage *image) {
+    if (!image->rgba || !image->width || !image->height ||
+        image->width > 16384 || image->height > 16384) return nil;
+    NSUInteger bytes = 0;
+    for (NSUInteger w = image->width, h = image->height;; w = MAX(1, w / 2), h = MAX(1, h / 2)) {
+        bytes += w * h * 4;
+        if (w == 1 && h == 1) break;
+    }
+    if (bytes > HD_CACHE_BYTES) return nil;
+    if (s_hd_generation != image->generation) {
+        wide_flush();
+        for (int i = 0; i < HD_CACHE_COUNT; ++i) s_hd_texture[i] = nil;
+        s_hd_bytes = 0;
+        s_hd_generation = image->generation;
+    }
+    for (int i = 0; i < HD_CACHE_COUNT; ++i) {
+        if (s_hd_texture[i] && s_hd_key[i] == image->cache_key) {
+            s_hd_age[i] = ++s_hd_clock;
+            return s_hd_texture[i];
+        }
+    }
+    int slot = -1;
+    while (slot < 0) {
+        int oldest = -1;
+        for (int i = 0; i < HD_CACHE_COUNT; ++i) {
+            if (!s_hd_texture[i]) {
+                if (s_hd_bytes + bytes <= HD_CACHE_BYTES) { slot = i; break; }
+            } else if (oldest < 0 || s_hd_age[i] < s_hd_age[oldest]) {
+                oldest = i;
+            }
+        }
+        if (slot >= 0) break;
+        wide_flush();
+        s_hd_bytes -= s_hd_size[oldest];
+        s_hd_texture[oldest] = nil;
+    }
+    id<MTLTexture> texture = [s_device newTextureWithDescriptor:
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                            width:image->width height:image->height mipmapped:YES]];
+    if (!texture) return nil;
+    [texture replaceRegion:MTLRegionMake2D(0, 0, image->width, image->height)
+               mipmapLevel:0 withBytes:image->rgba bytesPerRow:image->stride];
+    if (texture.mipmapLevelCount > 1) {
+        // The new texture is independent of commands in the current frame.
+        // Submit its mip chain first so every draw on the queue sees it ready.
+        id<MTLCommandBuffer> upload = [s_queue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [upload blitCommandEncoder];
+        [blit generateMipmapsForTexture:texture];
+        [blit endEncoding];
+        [upload commit];
+    }
+    s_hd_texture[slot] = texture;
+    s_hd_size[slot] = bytes;
+    s_hd_bytes += bytes;
+    s_hd_key[slot] = image->cache_key;
+    s_hd_age[slot] = ++s_hd_clock;
+    return texture;
+}
 
 extern int g_ws_bd_stretch_on, g_ws_bd_stretch_pct, g_ws_bd_phase_mode, g_ws_bd_phase_thresh;
 extern int g_ws_tex_edge_pct;
@@ -1243,7 +1450,7 @@ static void wide_flush(void) {
             [e setScissorRect:d->sc];
             [e setVertexBytes:d->v length:(NSUInteger)d->n * sizeof d->v[0] atIndex:0];
             [e setVertexBytes:&d->u length:sizeof d->u atIndex:1];
-            [e setFragmentBytes:&d->u length:sizeof d->u atIndex:1];
+            bind_hd(e, &d->u, d->replacement);
             [e drawPrimitives:d->line ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
                   vertexStart:0 vertexCount:(NSUInteger)d->n];
         }
@@ -1411,6 +1618,8 @@ static void wide_mirror(const MetalVtx *v, int n, int line, const int b[4], int 
                              (NSUInteger)(x1 - x0) * S, (NSUInteger)(y1 - y0 + 1) * S};
     d->u = (MetalU){0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode, 0,
                     0.0f, (float)wide_dx(), (float)W / 2.0f, scale, center};
+    d->replacement = s_hd_draw;
+    set_hd_uniforms(&d->u);
     memcpy(d->v, v, (size_t)n * sizeof *v);
 }
 
@@ -1422,6 +1631,7 @@ static void wide_flat_rect(int wx, int y, int ww, int h, uint16_t c) {
     WideDraw *d = wide_push();
     if (!d) return;
     const int S = s_scale, W = s_wide_w;
+    d->replacement = nil;
     memset(d->v, 0, sizeof d->v);
     const float x0 = (float)wx, fy0 = (float)y, x1 = (float)(wx + ww), fy1 = (float)(y + h);
     const float xs[6] = {x0, x1, x0, x1, x0, x1}, ys[6] = {fy0, fy0, fy1, fy0, fy1, fy1};
@@ -1476,9 +1686,10 @@ static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth, 
     [e setScissorRect:sc];
     MetalU u = {0.5f / (float)S - 1.0f / 64.0f, (uint32_t)S, (uint32_t)s_dither_mode,
                 0, depth ? s_depth_tolerance : 0.0f, 0.0f, 512.0f, 1.0f, 0.0f};
+    set_hd_uniforms(&u);
     [e setVertexBytes:v length:(NSUInteger)n * sizeof *v atIndex:0];
     [e setVertexBytes:&u length:sizeof u atIndex:1];
-    [e setFragmentBytes:&u length:sizeof u atIndex:1];
+    bind_hd(e, &u, s_hd_draw);
     [e drawPrimitives:line ? MTLPrimitiveTypeLine : MTLPrimitiveTypeTriangle
           vertexStart:0 vertexCount:(NSUInteger)n];
     if (depth) {
@@ -1655,7 +1866,8 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
         ? 0u : (uint32_t)s_tex_filter;
     uint32_t f = prim_flags(semi, dither && !raw) | VF_TEXTURED | ((uint32_t)depth << 2) |
                  (filter << 10);
-    if (raw) f |= VF_RAW;
+    if (raw || ((f & VF_DITHER) && gr_texture_modulation_is_neutral(col)))
+        f |= VF_SKIP_MODULATION;
     if (perspective) f |= VF_PERSPECTIVE;
     MetalVtx v[3] = {0};
     int b[4];
@@ -1677,7 +1889,19 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
     const int projected = precise && s_depth_valid;
     const int depth_tested = depth_for_triangle(semi, projected);
     if (projected) pgxp_triangle(v, b, depth_tested, 1, perspective);
+    if (s_field_pack && gpu_hd_textures_acquire_draw(tp, cx, cy, lim, s_twin, semi >= 0, &s_hd_image)) {
+        if (s_hd_image.alpha_mode >= 2 && s_hd_image.alpha_mode <= 4)
+            s_hd_draw = hd_texture(&s_hd_image);
+        if (s_hd_draw) {
+            gpu_hd_textures_note_applied();
+#ifdef PSX_FIELD_PARITY_TRACE
+            gpu_hd_textures_trace_applied(s_hd_image.cache_key);
+#endif
+        }
+    }
     draw(v, 3, 0, b, depth_tested, 1);
+    s_hd_draw = nil;
+    if (s_field_pack) gpu_hd_textures_release_image(&s_hd_image);
     if (triangle) consume_triangle();
 }
 
@@ -1711,6 +1935,7 @@ static void mb_draw_flat_triangle(int x0, int y0, int x1, int y1, int x2, int y2
     const uint16_t cs[3] = {c, c, c};
     geometry(xs, ys, cs, 3, 0, s_precise_valid);
     consume_triangle();
+    if (s_field_pack) sw_draw_flat_triangle(x0, y0, x1, y1, x2, y2, c);
 }
 static void mb_draw_gouraud_triangle(int x0, int y0, uint16_t c0, int x1, int y1, uint16_t c1,
                                      int x2, int y2, uint16_t c2) {
@@ -1718,6 +1943,7 @@ static void mb_draw_gouraud_triangle(int x0, int y0, uint16_t c0, int x1, int y1
     const uint16_t cs[3] = {c0, c1, c2};
     geometry(xs, ys, cs, 3, 1, s_precise_valid);
     consume_triangle();
+    if (s_field_pack) sw_draw_gouraud_triangle(x0, y0, c0, x1, y1, c1, x2, y2, c2);
 }
 static void mb_draw_textured_triangle(int x0, int y0, int u0, int v0, int x1, int y1, int u1,
                                       int v1, int x2, int y2, int u2, int v2, uint16_t cx,
@@ -1727,6 +1953,7 @@ static void mb_draw_textured_triangle(int x0, int y0, int u0, int v0, int x1, in
     float col[9];
     modulation(col);
     textured(xs, ys, us, vs, col, tp, cx, cy, s_mod_raw, semi_code(), 1, NULL);
+    if (s_field_pack) sw_draw_textured_triangle(x0, y0, u0, v0, x1, y1, u1, v1, x2, y2, u2, v2, cx, cy, tp);
 }
 static void mb_draw_shaded_textured_triangle(int x0, int y0, int u0, int v0, uint32_t c0,
                                              int x1, int y1, int u1, int v1, uint32_t c1,
@@ -1742,6 +1969,7 @@ static void mb_draw_shaded_textured_triangle(int x0, int y0, int u0, int v0, uin
         col[i * 3 + 2] = (float)((cc[i] >> 16) & 0xFF) / 255.0f;
     }
     textured(xs, ys, us, vs, col, tp, cx, cy, raw, semi_code(), 1, NULL);
+    if (s_field_pack) sw_draw_shaded_textured_triangle(x0, y0, u0, v0, c0, x1, y1, u1, v1, c1, x2, y2, u2, v2, c2, cx, cy, tp, raw);
 }
 static void mb_draw_flat_rect(int x, int y, int w, int h, uint16_t c) {
     if (w <= 0 || h <= 0) return;
@@ -1760,24 +1988,29 @@ static void mb_draw_flat_rect(int x, int y, int w, int h, uint16_t c) {
     const int xs2[3] = {x + w, x, x + w}, ys2[3] = {y, y + h, y + h};
     geometry(xs2, ys2, cs, 3, 0, 0);
     s_wide_suppress = 0;
+    if (s_field_pack) sw_draw_flat_rect(x, y, w, h, c);
 }
 static void mb_draw_textured_rect(int x, int y, int w, int h, int u, int v, uint16_t cx,
                                   uint16_t cy, uint16_t tp) {
     textured_rect(x, y, w, h, u, v, u + w, v + h, cx, cy, tp);
+    if (s_field_pack) sw_draw_textured_rect(x, y, w, h, u, v, cx, cy, tp);
 }
 static void mb_draw_textured_rect_scaled(int x, int y, int w, int h, int u0, int v0, int u1,
                                          int v1, uint16_t cx, uint16_t cy, uint16_t tp) {
     textured_rect(x, y, w, h, u0, v0, u1, v1, cx, cy, tp);
+    if (s_field_pack) sw_draw_textured_rect_scaled(x, y, w, h, u0, v0, u1, v1, cx, cy, tp);
 }
 static void mb_draw_line(int x0, int y0, int x1, int y1, uint16_t c) {
     const int xs[2] = {x0, x1}, ys[2] = {y0, y1};
     const uint16_t cs[2] = {c, c};
     geometry(xs, ys, cs, 2, 0, 0);
+    if (s_field_pack) sw_draw_line(x0, y0, x1, y1, c);
 }
 static void mb_draw_shaded_line(int x0, int y0, uint16_t c0, int x1, int y1, uint16_t c1) {
     const int xs[2] = {x0, x1}, ys[2] = {y0, y1};
     const uint16_t cs[2] = {c0, c1};
     geometry(xs, ys, cs, 2, 1, 0);
+    if (s_field_pack) sw_draw_shaded_line(x0, y0, c0, x1, y1, c1);
 }
 
 void metal_renderer_sync_cpu_scanout(void) {
@@ -1792,7 +2025,8 @@ static int mb_render_display(uint32_t *out, int pitch, int dx, int dy, int dw, i
 
 /* Reads native rect (dx, dy, dw, dh) of src at internal resolution, wrapping
  * at src's size, as ARGB rows of out. */
-static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
+static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int dy, int dw, int dh,
+                       int raw_rgb) {
     if (!s_ready || dw <= 0 || dh <= 0) return 0;
     const int S = s_scale, w = dw * S, h = dh * S;
     const NSUInteger bytes = (NSUInteger)w * h * 4;
@@ -1807,6 +2041,7 @@ static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int
     id<MTLComputeCommandEncoder> e = encoder();
     [e setTexture:src atIndex:0];
     [e setBuffer:s_export_buf offset:0 atIndex:0];
+    op.flags = raw_rgb ? 2u : 0u;
     dispatch(s_export, &op, (NSUInteger)w, (NSUInteger)h);
     finish_for(MetalFinishExportDisplay);
     const uint32_t *rows = s_export_buf.contents;
@@ -1816,7 +2051,13 @@ static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int
 }
 
 static int mb_render_display_hires(uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
-    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh);
+    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh, s_field_pack);
+}
+
+int metal_renderer_capture_display_hires(uint32_t *out, int pitch,
+                                         int dx, int dy, int dw, int dh) {
+    if (!out || (int64_t)pitch < (int64_t)dw * s_scale * 4) return 0;
+    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh, 1);
 }
 
 /* ---- Direct present ------------------------------------------------------
@@ -1904,7 +2145,7 @@ static int present_from(id<MTLTexture> src, int index, int dx, int dy, int dw, i
     }
     id<MTLComputeCommandEncoder> e = encoder();
     if (w != iw || h != ih) {
-        const uint32_t flags = 1u | (linear ? 0u : 4u) | (area ? 8u : 0u);
+        const uint32_t flags = 1u | (s_field_pack ? 2u : 0u) | (linear ? 0u : 4u) | (area ? 8u : 0u);
         MetalPresent p = {{(float)(dx * S), (float)((dy & (VRAM_H - 1)) * S)},
                           {(float)iw, (float)ih}, {(uint32_t)w, (uint32_t)h}, flags, 0u};
         [e setComputePipelineState:s_resolve_present];
@@ -1922,7 +2163,7 @@ static int present_from(id<MTLTexture> src, int index, int dx, int dy, int dw, i
         op.w = dw;
         op.h = dh;
         op.scale = (uint32_t)S;
-        op.flags = 1u;
+        op.flags = 1u | (s_field_pack ? 2u : 0u);
         [e setTexture:src atIndex:0];
         [e setTexture:first atIndex:1];
         dispatch(s_export_present, &op, (NSUInteger)iw, (NSUInteger)ih + 1u);
@@ -2131,7 +2372,7 @@ static int mb_render_wide_display(uint32_t *out, int pitch, int base_x, int disp
     const int surf = wide_surface(base_x, 0);
     if (surf < 0) return 0;
     wide_blit_center(surf);
-    return export_rect(s_wide_tex[surf], out, pitch, 0, disp_y, s_wide_w, disp_h);
+    return export_rect(s_wide_tex[surf], out, pitch, 0, disp_y, s_wide_w, disp_h, s_field_pack);
 }
 
 static int mb_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh, int base_x) {
@@ -2141,12 +2382,13 @@ static int mb_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh, in
     wide_blit_center(surf);
     *ow = W;
     *oh = H;
-    return export_rect(s_wide_tex[surf], out, W * 4, 0, 0, s_wide_w, VRAM_H);
+    return export_rect(s_wide_tex[surf], out, W * 4, 0, 0, s_wide_w, VRAM_H, s_field_pack);
 }
 
 static void mb_vram_write(int x, int y, uint16_t pixel) {
     ensure_cpu(MetalFinishWritePixel);
     sw_vram_write(x, y, pixel);
+    if (s_depth24) note_native_upload(x, y, 1, 1, 1);
     queue_upload(x, y, 1, 1, &pixel);
 }
 
@@ -2163,6 +2405,15 @@ static void mb_vram_transfer_in(int x, int y, int w, int h, const uint16_t *data
      * writes both GPU copies in order after earlier draws. Leave stale
      * CPU rows marked until a read needs the completed GPU result. */
     sw_vram_transfer_in(x, y, w, h, data);
+    if (s_depth24) {
+        GpuDisplayInfo di;
+        gpu_get_display_info(&di);
+        const int movie = psx_depth24_is_movie_upload(
+            (int)(di.display_x & 1023u), (int)(di.display_y & 511u),
+            (int)di.width, (int)di.height, x, y, w, h);
+        if (movie) note_movie_band(&di);
+        note_native_upload(x, y, w, h, !movie);
+    }
     queue_upload(x, y, w, h, data);
     s_upload_after_draws |= s_cpu_stale;
 }
@@ -2186,7 +2437,33 @@ static void mb_set_draw_offset(int x, int y) { sw_set_draw_offset(x, y); }
 
 static void mb_vram_upload_open(int open) { s_upload_open = open; }
 
-static void mb_display_mode_changed(void) {}
+static void mb_display_mode_changed(void) {
+    const int depth24 = gpu_display_is_depth24();
+    if (depth24 == s_depth24) return;
+    s_depth24 = depth24;
+    if (depth24) {
+        ensure_cpu(MetalFinishCpuDisplay);
+        reset_movie_band();
+        memset(s_native_upload, 0, sizeof s_native_upload);
+        return;
+    }
+
+    const int w = s_movie_x1 - s_movie_x0, h = s_movie_y1 - s_movie_y0;
+    if (w <= 0 || h <= 0) return;
+    ensure_cpu(MetalFinishCpuDisplay);
+    uint16_t *band = malloc((size_t)w * h * sizeof *band);
+    if (!band) psx_fatal_halt("Metal renderer: could not restore the 15-bit movie band");
+    for (int row = 0; row < h; ++row) {
+        const size_t offset = (size_t)(s_movie_y0 + row) * VRAM_W + s_movie_x0;
+        for (int col = 0; col < w; ++col)
+            band[(size_t)row * w + col] =
+                s_native_upload[offset + col] ? s_vram[offset + col] : 0;
+    }
+    queue_upload(s_movie_x0, s_movie_y0, w, h, band);
+    mark_stale(s_movie_y0, h);
+    free(band);
+    reset_movie_band();
+}
 
 static const GpuRenderBackend k_metal = {
     .name = "metal",

@@ -51,6 +51,16 @@ void gr_set_mask_bits(int set_bit, int check_bit);
 void gr_set_texture_window(uint32_t raw);
 void gr_set_color_modulation(int r, int g, int b, int raw_texture);
 
+/* The neutral modulation byte (0x80) is unity. A constant triangle can
+ * skip the multiply so interpolator roundoff cannot lower an exact colour
+ * across a dither threshold. Opcode-based dither eligibility stays separate. */
+static inline int gr_texture_modulation_is_neutral(const float col[9]) {
+    const float neutral = 128.0f / 255.0f;
+    for (int i = 0; i < 9; ++i)
+        if (col[i] != neutral) return 0;
+    return 1;
+}
+
 /* Sub-pixel vertex override for the NEXT triangle ([video] geometry_correction).
  * x/y are signed 16.16 screen coordinates carrying the projection fraction the
  * GTE discarded; the integer positions still passed to gr_draw_*_triangle

@@ -72,6 +72,7 @@ extern "C" int g_psx_track_last_store;
 extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "overlay_backend.h"
 #include "gpu.h"
+#include "gpu_render_record.h"
 #include "draw_distance.h"
 #include "mod_immediate.h"
 #include "display_scanout.h"
@@ -8657,16 +8658,14 @@ static void depth24_stage_scanout(const GpuDisplayInfo *di, uint32_t *buf,
                                   uint32_t w) {
     if (!di || !buf || w == 0u)
         return;
-    /* gpu.c stages the visible rows and black-fills the uncovered trailing
-     * columns (the same code depth24_present_hold_exec_test renders). */
-    const uint32_t rows = gpu_depth24_stage_scanout(
-        di, buf, w, (uint32_t)g_video_depth24_trailing_margin);
-    if (rows == 0u || w < 8u || s_d24_cutover_blank <= 0)
-        return;
-    s_d24_cutover_blank--;
-    const size_t count = (size_t)w * di->screen_height;
-    for (size_t i = 0; i < count; i++)
-        buf[i] = 0xFF000000u;
+    PsxDepth24Frame frame = gpu_depth24_scanout_frame(
+        di, w, (uint32_t)g_video_depth24_trailing_margin);
+    if (frame.rows && w >= 8u && s_d24_cutover_blank > 0) {
+        --s_d24_cutover_blank;
+        frame.rows = 0;
+    }
+    gpu_depth24_render_frame(&frame, buf);
+    gr_record_depth24_frame(&frame);
 }
 
 enum {
@@ -12327,6 +12326,9 @@ static void sdl_vblank_present(void) {
     sync_guest_cadence_to_video_standard();
     NetplayVblankEpilogue ep = sdl_vblank_present_body();
     render_thread_vblank();
+#ifdef PSX_FIELD_PARITY_TRACE
+    debug_server_field_trace_frame();
+#endif
     /* Selfcheck span-end rewind: after present-body C++ RAII, before any
      * further guest progress. Longjmps on success — keeps every resim load
      * on the same VBlank boundary (BB fast-poll tails forked #2 vs #3). */

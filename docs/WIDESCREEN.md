@@ -58,8 +58,11 @@ the grid each frame with `psx_mod_tag_resample_quads(first, count, stride)`
 
 The result is a true 16:9 swirl of the 16:9 field image. Render-only:
 canonical VRAM and 4:3 are unchanged, and backends without `wide_resample`
-(software, OpenGL today) keep the per-quad mirror. Metal implements it
-(`wide_resample` kernel).
+(software today) keep the per-quad mirror. Metal implements it
+(`wide_resample` kernel); OpenGL implements it as `glb_wide_resample`, which
+copies the source rows to a scratch texture first (GL cannot sample the
+surface it draws into) and replays on the render thread as
+`RTH_WIDE_RESAMPLE`.
 
 ## Finite 2D backdrop falls back to 4:3 (2026-10-07)
 

@@ -124,6 +124,9 @@ void debug_server_record_frame(void);
 /* Bounded exact display-image history, independent of listener/CPU tracing.
  * Call once per vblank before advancing the shared frame number. */
 void debug_server_record_display_frame(void);
+#ifdef PSX_FIELD_PARITY_TRACE
+void debug_server_field_trace_frame(void);
+#endif
 /* Operator capture mark (hotkey, present thread): freeze the always-on display
  * and GP0 rings at this instant and save the presented native-wide frame, so a
  * transient glitch can be read back afterwards over TCP (capture_mark). */

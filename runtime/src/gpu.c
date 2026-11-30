@@ -4896,6 +4896,14 @@ const uint16_t* gpu_get_vram(void) {
     return vram;
 }
 
+uint32_t gpu_vram_upload_prefix(uint32_t *x, uint32_t *y, uint32_t *width) {
+    *x = vram_write_x;
+    *y = vram_write_y;
+    *width = vram_write_w;
+    return gp0_state == GP0_VRAM_WRITE
+        ? (uint32_t)vram_write_row * vram_write_w + vram_write_col : 0;
+}
+
 /* Depth24: note/query/reset the CPU→VRAM upload span tracked above. Used to
  * hide trailing RGB columns when a movie blit doesn't fill the full CRTC
  * width — MotK's Star Wars crawl leaves ~8px of stale VRAM on the right.
@@ -5060,30 +5068,7 @@ void gpu_depth24_present_row(const GpuDisplayInfo* di, uint32_t y, uint32_t* out
         for (uint32_t x = 0; x < count; x++) out[x] = 0xFF000000u;
         return;
     }
-    uint32_t base_byte_x = (di->display_x & 1023u) * 2u;
-    const uint16_t* row = vram + (size_t)vy * 1024u;
-    uint32_t valid = 0u;
-    uint32_t x;
-
-    if (base_byte_x <= 2045u)
-        valid = (2045u - base_byte_x) / 3u + 1u;
-    if (valid > count)
-        valid = count;
-
-    for (x = 0; x < valid; x++) {
-        uint32_t byte_x = base_byte_x + x * 3u;
-        uint32_t bx1 = byte_x + 1u;
-        uint32_t bx2 = byte_x + 2u;
-        uint32_t hw0 = row[byte_x >> 1];
-        uint32_t hw1 = row[bx1 >> 1];
-        uint32_t hw2 = row[bx2 >> 1];
-        uint8_t r = (byte_x & 1u) ? (uint8_t)(hw0 >> 8) : (uint8_t)hw0;
-        uint8_t g = (bx1 & 1u) ? (uint8_t)(hw1 >> 8) : (uint8_t)hw1;
-        uint8_t b = (bx2 & 1u) ? (uint8_t)(hw2 >> 8) : (uint8_t)hw2;
-        out[x] = 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
-    }
-    for (; x < count; x++)
-        out[x] = 0xFF000000u;
+    psx_depth24_unpack_row(vram + (size_t)vy * 1024u, di->display_x, out, count);
 }
 
 /* Depth24 present staging, shared by every CPU present path: compose the
@@ -5094,32 +5079,44 @@ void gpu_depth24_present_row(const GpuDisplayInfo* di, uint32_t y, uint32_t* out
  * (lim == 0) only the last `margin` columns are blanked: blanking [0..w) left
  * MotK's FMV permanently black after the GP1(07h) hold reset the span.
  * Returns the source rows staged. */
+PsxDepth24Frame gpu_depth24_scanout_frame(const GpuDisplayInfo *di, uint32_t w,
+                                          uint32_t margin) {
+    PsxDepth24Frame frame = {0};
+    if (!di || !w || !di->screen_height) return frame;
+    frame.x = di->display_x;
+    frame.y = di->display_y;
+    frame.width = w;
+    frame.height = di->screen_height;
+    frame.origin_y = di->screen_origin_y;
+    frame.skip_y = di->screen_source_skip_y;
+    frame.rows = psx_display_clip_source_height(1, di->height, frame.height, frame.origin_y);
+    frame.visible_width = w;
+    if (w >= 8u && margin && margin < w) {
+        const uint32_t lim = gpu_depth24_rgb_limit(di->display_x, w);
+        frame.visible_width = w - margin;
+        if (lim && lim < frame.visible_width)
+            frame.visible_width = lim;
+    }
+    if (!frame.rows) return frame;
+    if (depth24_update_stream()) {
+        for (uint32_t y = 0; y < 512u; ++y)
+            if (s_d24_rows[y]) frame.row_mask[y / 8u] |= (uint8_t)(1u << (y & 7u));
+    } else {
+        memset(frame.row_mask, 0xFF, sizeof frame.row_mask);
+    }
+    return frame;
+}
+
+void gpu_depth24_render_frame(const PsxDepth24Frame *frame, uint32_t *buf) {
+    psx_depth24_render_frame(vram, frame, buf);
+}
+
 uint32_t gpu_depth24_stage_scanout(const GpuDisplayInfo *di, uint32_t *buf,
                                    uint32_t w, uint32_t margin) {
-    if (!di || !buf || w == 0u || di->screen_height == 0u)
-        return 0u;
-    const size_t count = (size_t)w * di->screen_height;
-    for (size_t i = 0; i < count; i++)
-        buf[i] = 0xFF000000u;
-    if (di->screen_origin_y >= di->screen_height)
-        return 0u;
-    uint32_t rows = di->height;
-    if (rows > di->screen_height - di->screen_origin_y)
-        rows = di->screen_height - di->screen_origin_y;
-    uint32_t *source = buf + (size_t)di->screen_origin_y * w;
-    for (uint32_t y = 0; y < rows; y++)
-        gpu_depth24_present_row(di, di->screen_source_skip_y + y,
-                                source + (size_t)y * w, w);
-    if (rows == 0u || w < 8u || margin == 0u || margin >= w)
-        return rows;
-    uint32_t start = w - margin;
-    uint32_t lim = gpu_depth24_rgb_limit(di->display_x, w);
-    if (lim > 0u && lim < w && lim < start)
-        start = lim;
-    for (uint32_t y = 0; y < rows; y++)
-        for (uint32_t x = start; x < w; x++)
-            source[(size_t)y * w + x] = 0xFF000000u;
-    return rows;
+    if (!buf) return 0;
+    const PsxDepth24Frame frame = gpu_depth24_scanout_frame(di, w, margin);
+    gpu_depth24_render_frame(&frame, buf);
+    return frame.rows;
 }
 
 int gpu_display_is_depth24(void) {

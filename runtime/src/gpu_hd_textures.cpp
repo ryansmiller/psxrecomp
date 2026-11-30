@@ -17,6 +17,9 @@
 #include <memory>
 #include <new>
 #include <string>
+#ifdef PSX_FIELD_PARITY_TRACE
+#include <set>
+#endif
 #include <vector>
 
 namespace {
@@ -566,6 +569,61 @@ extern "C" void gpu_hd_textures_restage(void) {
             hd_texture_pack_track_upload(session->beetle, r[0], r[1], r[2], r[3], words.data(), count, nullptr);
     }
 }
+#ifdef PSX_FIELD_PARITY_TRACE
+static bool trace_field_draws;
+static std::set<uint64_t> trace_cluts, trace_pages, trace_replacements;
+static std::array<bool, 64> trace_page_seen;
+
+static void clear_field_trace() {
+    trace_cluts.clear();
+    trace_pages.clear();
+    trace_replacements.clear();
+    trace_page_seen.fill(false);
+}
+
+extern "C" void gpu_hd_textures_trace_enable(int enabled) {
+    clear_field_trace();
+    trace_field_draws = enabled != 0;
+}
+
+extern "C" void gpu_hd_textures_trace_applied(uint64_t key) {
+    if (trace_field_draws) trace_replacements.insert(key);
+}
+
+extern "C" void gpu_hd_textures_trace_frame(FILE *file) {
+    for (const auto *values : {&trace_cluts, &trace_pages, &trace_replacements}) {
+        std::fputc('\t', file);
+        const char *separator = "";
+        for (uint64_t hash : *values) {
+            std::fprintf(file, "%s%016llx", separator, (unsigned long long)hash);
+            separator = ",";
+        }
+    }
+    clear_field_trace();
+}
+
+static void trace_field_query(const HdTextureDrawQuery& q, uint16_t tp) {
+    if (!trace_field_draws || q.depth >= 2) return;
+    constexpr uint64_t basis = UINT64_C(14695981039346656037);
+    constexpr uint64_t prime = UINT64_C(1099511628211);
+    uint64_t hash = basis;
+    const auto *clut = q.vram + (q.clut_y & 511u) * 1024u;
+    for (unsigned i = 0; i < (q.depth ? 256u : 16u); ++i)
+        hash = (hash ^ clut[(q.clut_x + i) & 1023u]) * prime;
+    trace_cluts.insert(hash);
+    const unsigned page = (tp & 31u) | (q.depth << 5);
+    if (trace_page_seen[page]) return;
+    trace_page_seen[page] = true;
+    hash = basis;
+    for (unsigned y = 0; y < 256; ++y) {
+        const auto *row = q.vram + ((q.page_y + y) & 511u) * 1024u;
+        for (unsigned x = 0; x < (64u << q.depth); ++x)
+            hash = (hash ^ row[(q.page_x + x) & 1023u]) * prime;
+    }
+    trace_pages.insert(hash);
+}
+#endif
+
 static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                                             const int limits[4], uint32_t window,
                                             int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
@@ -575,6 +633,9 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     ++session->diag.draw_queries;
     HdTextureDrawQuery query{};
     if (!make_query(tp, cx, cy, limits, window, query)) return 0;
+#ifdef PSX_FIELD_PARITY_TRACE
+    trace_field_query(query, tp);
+#endif
     dump_query(query, semi);
     if (!session->replacements) return 0;
     /* The lease is made only for a draw that matched: most textured draws
