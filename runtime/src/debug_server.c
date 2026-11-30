@@ -5129,9 +5129,25 @@ static void handle_frame(int id, const char *json)
  * (for example with and without a presentation mod) compare frame by frame
  * from that guest point on, independent of what happened before the load. */
 static int s_fp_reset_on_load = 0;
+#ifdef PSX_FIELD_PARITY_TRACE
+static FILE *s_field_trace;
+static const char *s_field_trace_error;
+static int s_field_trace_wait_load;
+static uint64_t s_field_trace_start;
+static unsigned s_field_trace_frames, s_field_trace_capture_from;
+static uint32_t s_field_trace_probe;
+static uint32_t *s_field_trace_pixels;
+static size_t s_field_trace_capacity;
+#endif
 void debug_server_note_savestate_loaded(void)
 {
     input_route_loaded();
+#ifdef PSX_FIELD_PARITY_TRACE
+    if (s_field_trace && s_field_trace_wait_load) {
+        s_field_trace_wait_load = 0;
+        s_field_trace_start = UINT64_MAX;
+    }
+#endif
     if (!s_fp_reset_on_load) return;
     s_fp_reset_on_load = 0;
     s_fp = (PsxFrameFingerprint)PSX_FRAME_FINGERPRINT_INIT;
@@ -10938,6 +10954,127 @@ encode:;
     send_fmt("{\"id\":%d,\"ok\":true,\"path\":\"%s\",\"width\":%u,"
              "\"height\":%u,\"scale\":%d}", id, path, ow, oh, scale);
 }
+
+#ifdef PSX_FIELD_PARITY_TRACE
+static void field_trace_close(const char *error)
+{
+    if (s_field_trace && fclose(s_field_trace) != 0 && !error)
+        error = "could not finish field trace";
+    s_field_trace = NULL;
+    s_field_trace_error = error;
+    gpu_hd_textures_trace_enable(0);
+    free(s_field_trace_pixels);
+    s_field_trace_pixels = NULL;
+    s_field_trace_capacity = 0;
+}
+
+/* Arm an offline trace before loading the common checkpoint. Without a path,
+ * report completion or a capture error. The title supplies its own RAM probe. */
+static void handle_field_trace(int id, const char *json)
+{
+    char path[1024], address[24];
+    if (!json_get_str(json, "path", path, sizeof path)) {
+        if (s_field_trace_error) { send_err(id, s_field_trace_error); return; }
+        send_fmt("{\"id\":%d,\"ok\":true,\"active\":%d}", id, s_field_trace != NULL);
+        return;
+    }
+    if (s_field_trace) { send_err(id, "a field trace is already armed"); return; }
+    const int frames = json_get_int(json, "frames", 0);
+    const int capture_from = json_get_int(json, "capture_from", 1);
+    if (frames < 1 || frames > 3600 || capture_from < 1 || capture_from > frames ||
+        !json_get_str(json, "probe_u16", address, sizeof address)) {
+        send_err(id, "invalid field trace frame range or RAM probe"); return;
+    }
+    const uint32_t probe = hex_to_u32(address);
+    if (probe < 0x80000000u || probe > 0x801ffffeu || (probe & 1u)) {
+        send_err(id, "field trace probe must be an aligned PS1 RAM address"); return;
+    }
+    s_field_trace = fopen(path, "wb");
+    if (!s_field_trace) { send_err(id, "cannot open field trace path"); return; }
+    s_field_trace_error = NULL;
+    s_field_trace_wait_load = 1;
+    s_field_trace_frames = (unsigned)frames;
+    s_field_trace_capture_from = (unsigned)capture_from;
+    s_field_trace_probe = probe;
+    fputs("frame\tprobe\twidth\theight\trgb\tvram\tcluts\tpages\treplacements\n", s_field_trace);
+    send_ok(id);
+}
+
+static int field_trace_rgb(const GpuDisplayInfo *di, unsigned w, unsigned h, uint64_t *hash)
+{
+    const size_t count = (size_t)w * h;
+    if (count > s_field_trace_capacity) {
+        uint32_t *pixels = realloc(s_field_trace_pixels, count * sizeof *pixels);
+        if (!pixels) return 0;
+        s_field_trace_pixels = pixels;
+        s_field_trace_capacity = count;
+    }
+    int n = 0;
+    const int pitch = (int)(w * sizeof(uint32_t));
+    if (gr_backend() == GR_BACKEND_OPENGL) {
+        int width = 0, height = 0;
+        n = gl_renderer_read_display_hires(di->display_x, di->display_y, di->width, di->height,
+                                          s_field_trace_pixels, (int)count, &width, &height);
+        if (width != (int)w || height != (int)h) return 0;
+    }
+#ifdef PSX_METAL_RENDERER
+    else if (gr_backend() == GR_BACKEND_METAL)
+        n = metal_renderer_capture_display_hires(s_field_trace_pixels, pitch,
+                                                  di->display_x, di->display_y, di->width, di->height);
+#endif
+    if (n <= 0 || (size_t)n != count) return 0;
+    *hash = UINT64_C(14695981039346656037);
+    for (size_t i = 0; i < count; ++i)
+        *hash = (*hash ^ (s_field_trace_pixels[i] & 0xFFFFFFu)) * UINT64_C(1099511628211);
+    return 1;
+}
+
+void debug_server_field_trace_frame(void)
+{
+    if (!s_field_trace || s_field_trace_wait_load) return;
+    if (s_field_trace_start == UINT64_MAX) {
+        s_field_trace_start = s_frame_count;
+        gpu_hd_textures_trace_enable(1);
+        return;
+    }
+    const uint64_t frame = s_frame_count - s_field_trace_start;
+    if (frame == 0) return;
+    if (frame > s_field_trace_frames) { field_trace_close("field trace missed VBlank"); return; }
+
+    int captured = 0;
+    unsigned w = 0, h = 0;
+    uint64_t rgb_hash = 0, vram_hash = UINT64_C(14695981039346656037);
+    if (frame >= s_field_trace_capture_from) {
+        GpuDisplayInfo di;
+        gpu_get_display_info(&di);
+        const int scale = gr_scale();
+        if (di.depth24 || di.disabled || !di.width || !di.height || scale < 1) {
+            field_trace_close("field trace requires an enabled 15-bit display"); return;
+        }
+        w = di.width * (unsigned)scale;
+        h = di.height * (unsigned)scale;
+        if (!field_trace_rgb(&di, w, h, &rgb_hash)) {
+            field_trace_close("field trace could not read the hardware surface"); return;
+        }
+        static uint16_t vram[1024 * 512];
+        gr_vram_transfer_out(0, 0, 1024, 512, vram);
+        for (size_t i = 0; i < sizeof vram / sizeof *vram; ++i)
+            vram_hash = (vram_hash ^ vram[i]) * UINT64_C(1099511628211);
+        captured = 1;
+    }
+    fprintf(s_field_trace, "%llu\t%u\t%u\t%u\t", (unsigned long long)frame,
+            psx_read_half(s_field_trace_probe), w, h);
+    if (captured)
+        fprintf(s_field_trace, "%016llx\t%016llx",
+                (unsigned long long)rgb_hash, (unsigned long long)vram_hash);
+    else
+        fputc('\t', s_field_trace);
+    gpu_hd_textures_trace_frame(s_field_trace);
+    fputc('\n', s_field_trace);
+    if (ferror(s_field_trace)) field_trace_close("could not write field trace");
+    else if (frame == s_field_trace_frames) field_trace_close(NULL);
+}
+#endif
 
 /* video_info — the Internal resolution state end to end: the preset and its
  * reference height, the scale requested of the backend, the scale the GL hr
@@ -17144,6 +17281,9 @@ static const CmdEntry s_commands[] = {
     { "video_set",         handle_video_set },
     { "display_timing",    handle_display_timing },
     { "hd_textures",       handle_hd_textures },
+#ifdef PSX_FIELD_PARITY_TRACE
+    { "field_trace",        handle_field_trace },
+#endif
     { "dynres",            handle_dynres },
     { "dynres_force",      handle_dynres_force },
     { "dynres_check",      handle_dynres_check },
@@ -18112,6 +18252,9 @@ void debug_server_check_watchpoints(void)
 
 void debug_server_shutdown(void)
 {
+#ifdef PSX_FIELD_PARITY_TRACE
+    if (s_field_trace) field_trace_close("field trace interrupted");
+#endif
     /* Join before closing: the worker keeps sole ownership of its sockets
      * while its cancellable waits are active. */
     io_set_running(0);

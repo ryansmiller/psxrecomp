@@ -4921,7 +4921,12 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
                                         semi >= 0, &hd)) {
             hd_tex = hd_gl_texture(&hd);
             if (!hd_tex) hd.alpha_mode = 0;
-            else gpu_hd_textures_note_applied();
+            else {
+                gpu_hd_textures_note_applied();
+#ifdef PSX_FIELD_PARITY_TRACE
+                gpu_hd_textures_trace_applied(hd.cache_key);
+#endif
+            }
         }
     }
     mark_prim_dirty(xs, ys, 3, 1 /* textured */);

@@ -1892,7 +1892,12 @@ static void textured(const int *xs, const int *ys, const int *us_in, const int *
     if (s_field_pack && gpu_hd_textures_acquire_draw(tp, cx, cy, lim, s_twin, semi >= 0, &s_hd_image)) {
         if (s_hd_image.alpha_mode >= 2 && s_hd_image.alpha_mode <= 4)
             s_hd_draw = hd_texture(&s_hd_image);
-        if (s_hd_draw) gpu_hd_textures_note_applied();
+        if (s_hd_draw) {
+            gpu_hd_textures_note_applied();
+#ifdef PSX_FIELD_PARITY_TRACE
+            gpu_hd_textures_trace_applied(s_hd_image.cache_key);
+#endif
+        }
     }
     draw(v, 3, 0, b, depth_tested, 1);
     s_hd_draw = nil;
