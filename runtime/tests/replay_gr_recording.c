@@ -17,7 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "gpu_render_record.h"
+#include "grr_scanout_replay.h"
 #include "gpu_sw_renderer.h"
 #ifdef PSX_MACOS_METAL_RASTERIZER
 #include "../src/gpu_metal_rasterizer.h"
@@ -90,7 +90,7 @@ static const char *const k_names[GRR_OP_COUNT] = {
     "RENDER_DISPLAY_HIRES", "VRAM_WRITE", "VRAM_READ", "TRANSFER_IN",
     "TRANSFER_OUT", "SET_DRAW_AREA", "GET_DRAW_AREA", "SET_DRAW_OFFSET",
     "BATCH_BEGIN", "BATCH_END", "BATCH_SYNC", "UNSUPPORTED", "WIDE_CONFIGURE",
-    "WIDE_SET_VIEW", "WIDE_SET_TARGET", "WIDE_DISABLE_TARGET",
+    "WIDE_SET_VIEW", "WIDE_SET_TARGET", "WIDE_DISABLE_TARGET", "DISPLAY_MODE", "SCANOUT_RGB888",
 };
 
 /* Reports where two snapshots differ: settings, native VRAM or the mirror. */
@@ -132,9 +132,9 @@ static int run(const char *name, const uint8_t *data, size_t size, int metal,
     take(&r, magic, sizeof magic);
     const uint32_t version = (uint32_t)i32(&r);
     const uint32_t state_size = (uint32_t)i32(&r);
-    if (r.bad || memcmp(magic, GRR_MAGIC, 8) != 0 || version != GRR_VERSION ||
+    if (r.bad || memcmp(magic, GRR_MAGIC, 8) != 0 || !grr_version_supported(version) ||
         (size_t)(r.end - r.p) < state_size) {
-        fprintf(stderr, "%s: not a version %u renderer recording\n", name, GRR_VERSION);
+        fprintf(stderr, "%s: not a supported renderer recording\n", name);
         return 0;
     }
     setenv("PSX_METAL_RASTERIZER", metal ? "1" : "0", 1);
@@ -157,7 +157,7 @@ static int run(const char *name, const uint8_t *data, size_t size, int metal,
     while (ok) {
         uint8_t code;
         take(&r, &code, 1);
-        if (r.bad || code >= GRR_OP_COUNT) {
+        if (r.bad || code >= GRR_OP_COUNT || (version == 1u && code >= GRR_DISPLAY_MODE)) {
             fprintf(stderr, "%s: truncated or unknown op at byte %td\n", name, r.p - data);
             ok = 0;
             break;
@@ -233,6 +233,19 @@ static int run(const char *name, const uint8_t *data, size_t size, int metal,
         case GRR_SHADED_LINE:
             for (int i = 0; i < 6; ++i) a[i] = i32(&r);
             sw_draw_shaded_line(a[0], a[1], (uint16_t)a[2], a[3], a[4], (uint16_t)a[5]); break;
+        case GRR_DISPLAY_MODE:
+            for (int i = 0; i < 5; ++i) a[i] = i32(&r);
+            if (!grr_display_mode_valid(a)) ok = 0;
+            break;
+        case GRR_SCANOUT_RGB888: {
+            PsxDepth24Frame scanout;
+            sw_metal_batch_sync();
+            const uint16_t *image = grr_read_scanout(&r.p, r.end, &scanout, g_vram, pixels);
+            if (!image) { ok = 0; break; }
+            psx_depth24_render_frame(image, &scanout, display);
+            h = fnv(h, display, (size_t)scanout.width * scanout.height * sizeof *display);
+            break;
+        }
         case GRR_RENDER_DISPLAY:
         case GRR_RENDER_DISPLAY_HIRES: {
             for (int i = 0; i < 6; ++i) a[i] = i32(&r);

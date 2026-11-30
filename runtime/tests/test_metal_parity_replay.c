@@ -9,13 +9,15 @@
  * (default 60; 0 = none). SCALE replays at another internal scale than the
  * recording's (no OpenGL reference exists for it; the images show the
  * result). The opening snapshot goes in as test_gpu_parity_replay.c applies
- * it, with the same two limits: its high-resolution mirror is not loaded,
- * and 24-bit display is not modelled. Wide compositor ops are not replayed:
+ * it. The high-resolution mirror starts from native VRAM. RGB888 scanout
+ * uses the native VRAM mirror and the recorded CRTC layout. Wide
+ * compositor ops are not replayed:
  * the Metal backend has no wide surfaces yet. With PARITY_BACKEND=software
  * in the environment the software renderer replays instead, as a faithful
  * reference at 1x, 2x and 4x. PARITY_DIRECT=1 captures each Metal frame
  * through the direct-present surface (metal_renderer_present_direct) instead
- * of the readback; without extra settings its digests must not change.
+ * of the readback. Without extra settings, v1 uses the same 5-bit expansion
+ * as direct present. The v2 default readback uses raw surface RGB like GL.
  * Optionally set PARITY_OUTPUT=WIDTHxHEIGHT and PARITY_AA=0|1|2
  * (off, FXAA, FXAA HQ) to exercise the GPU resize and post-AA passes. */
 #include <CoreVideo/CoreVideo.h>
@@ -23,10 +25,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "gpu.h"
 #include "gpu_metal_renderer.h"
 #include "gpu_render.h"
-#include "gpu_render_record.h"
+#include "grr_scanout_replay.h"
 #include "gpu_sw_renderer.h"
+
+extern GpuDisplayInfo metal_fixture_display_info;
 
 int g_ws_bd_stretch_on, g_ws_bd_stretch_pct;
 int psx_ws_prim_in_backdrop(void) { return 0; }
@@ -148,9 +153,9 @@ int main(int argc, char **argv) {
     const uint32_t version = (uint32_t)grr_i32(&r);
     const uint32_t state_size = (uint32_t)grr_i32(&r);
     GrrState h;
-    if (!data || r.bad || memcmp(magic, GRR_MAGIC, 8) != 0 || version != GRR_VERSION ||
+    if (!data || r.bad || memcmp(magic, GRR_MAGIC, 8) != 0 || !grr_version_supported(version) ||
         (size_t)(r.end - r.p) < state_size || state_size < sizeof h + sizeof vram) {
-        fprintf(stderr, "FAIL %s is not a version %u renderer recording\n", argv[1], GRR_VERSION);
+        fprintf(stderr, "FAIL %s is not a supported renderer recording\n", argv[1]);
         return 2;
     }
     memcpy(&h, r.p, sizeof h);
@@ -197,9 +202,10 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/frames.tsv", argv[2]);
     FILE *index = fopen(path, "w");
     if (!index) { fprintf(stderr, "FAIL cannot write %s\n", path); return 2; }
-    fprintf(index, "frame\top\tx\ty\tw\th\twidth\theight\tdigest\n");
+    fprintf(index, "frame\top\tx\ty\tw\th\twidth\theight\tdigest\tdepth\n");
     const int surface_w = out_w > 1024 * scale ? out_w : 1024 * scale;
-    const int surface_h = out_h > 512 * scale ? out_h : 512 * scale;
+    const int surface_h = out_h > (int)PSX_DISPLAY_PRESENT_MAX_HEIGHT * scale
+        ? out_h : (int)PSX_DISPLAY_PRESENT_MAX_HEIGHT * scale;
     const size_t frame_cap = (size_t)surface_w * (size_t)surface_h;
     uint32_t *frame = (uint32_t *)malloc(frame_cap * 4);
     static uint16_t pixels[1024 * 512];
@@ -208,7 +214,7 @@ int main(int argc, char **argv) {
     while (ok) {
         uint8_t code;
         grr_take(&r, &code, 1);
-        if (r.bad || code >= GRR_OP_COUNT) { fprintf(stderr, "FAIL truncated at op %llu\n",
+        if (r.bad || code >= GRR_OP_COUNT || (version == 1u && code >= GRR_DISPLAY_MODE)) { fprintf(stderr, "FAIL truncated at op %llu\n",
                                                      (unsigned long long)ops); ok = 0; break; }
         if (code == GRR_END) break;
         if (code == GRR_UNSUPPORTED) { fprintf(stderr, "FAIL unsupported op\n"); ok = 0; break; }
@@ -282,41 +288,78 @@ int main(int argc, char **argv) {
         case GRR_RENDER_DISPLAY:
             for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
             break;
-        case GRR_RENDER_DISPLAY_HIRES: {
-            for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
-            int w = a[3] * scale, hh = a[4] * scale;
-            if (w <= 0 || hh <= 0 || (size_t)w * hh > frame_cap) break;
-            memset(frame, 0, (size_t)w * hh * 4);
-            if (direct) {
-                /* Alternate the two surfaces, as the window does. */
-                const int slot = (int)(frames & 1);
-                CVPixelBufferRef pb = (CVPixelBufferRef)
-                    metal_renderer_present_pixel_buffer(slot, surface_w, surface_h + 1);
-                int got_w = 0, got_h = 0;
-                if (!pb || !metal_renderer_present_direct(slot, a[1], a[2], a[3], a[4], out_w, out_h,
-                                                          aa, 1, &got_w, &got_h) ||
-                    CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
-                    fprintf(stderr, "FAIL direct present unavailable\n");
-                    ok = 0;
-                    break;
-                }
-                w = got_w;
-                hh = got_h;
-                const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
-                const size_t pitch = CVPixelBufferGetBytesPerRow(pb);
-                for (int y = 0; y < hh; ++y)
-                    memcpy(frame + (size_t)y * w, base + (size_t)y * pitch, (size_t)w * 4);
-                CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
-            } else if (!k->render_display_hires(frame, w * 4, a[1], a[2], a[3], a[4])) {
-                fprintf(stderr, "FAIL frame %llu not captured\n", (unsigned long long)frames);
+        case GRR_DISPLAY_MODE:
+            for (int i = 0; i < 5; ++i) a[i] = grr_i32(&r);
+            if (r.bad || !grr_display_mode_valid(a)) {
+                fprintf(stderr, "FAIL invalid display mode\n");
                 ok = 0;
                 break;
             }
+            metal_fixture_display_info.depth24 = a[0] != 0;
+            metal_fixture_display_info.display_x = (uint32_t)a[1];
+            metal_fixture_display_info.display_y = (uint32_t)a[2];
+            metal_fixture_display_info.width = (uint32_t)a[3];
+            metal_fixture_display_info.height = (uint32_t)a[4];
+            if (k->display_mode_changed) k->display_mode_changed();
+            break;
+        case GRR_SCANOUT_RGB888:
+        case GRR_RENDER_DISPLAY_HIRES: {
+            const int depth24 = code == GRR_SCANOUT_RGB888;
+            int w, hh;
+            if (depth24) {
+                PsxDepth24Frame scanout;
+                if (!software) metal_renderer_sync_cpu_scanout();
+                const uint16_t *image = grr_read_scanout(&r.p, r.end, &scanout, vram, staging);
+                if (!image || !metal_fixture_display_info.depth24 ||
+                    (size_t)scanout.width * scanout.height > frame_cap) {
+                    fprintf(stderr, "FAIL invalid RGB888 scanout\n");
+                    ok = 0;
+                    break;
+                }
+                a[1] = (int)scanout.x;
+                a[2] = (int)scanout.y;
+                a[3] = w = (int)scanout.width;
+                a[4] = hh = (int)scanout.height;
+                psx_depth24_render_frame(image, &scanout, frame);
+            } else {
+                for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
+                w = a[3] * scale;
+                hh = a[4] * scale;
+                if (w <= 0 || hh <= 0 || (size_t)w * hh > frame_cap) break;
+                memset(frame, 0, (size_t)w * hh * 4);
+                if (direct) {
+                    /* Alternate the two surfaces, as the window does. */
+                    const int slot = (int)(frames & 1);
+                    CVPixelBufferRef pb = (CVPixelBufferRef)
+                        metal_renderer_present_pixel_buffer(slot, surface_w, surface_h + 1);
+                    int got_w = 0, got_h = 0;
+                    if (!pb || !metal_renderer_present_direct(slot, a[1], a[2], a[3], a[4], out_w, out_h,
+                                                              aa, 1, &got_w, &got_h) ||
+                        CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) {
+                        fprintf(stderr, "FAIL direct present unavailable\n");
+                        ok = 0;
+                        break;
+                    }
+                    w = got_w;
+                    hh = got_h;
+                    const uint8_t *base = (const uint8_t *)CVPixelBufferGetBaseAddress(pb);
+                    const size_t pitch = CVPixelBufferGetBytesPerRow(pb);
+                    for (int y = 0; y < hh; ++y)
+                        memcpy(frame + (size_t)y * w, base + (size_t)y * pitch, (size_t)w * 4);
+                    CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
+                } else if (!((software || version == 1u)
+                             ? k->render_display_hires(frame, w * 4, a[1], a[2], a[3], a[4])
+                             : metal_renderer_capture_display_hires(frame, w * 4, a[1], a[2], a[3], a[4]))) {
+                    fprintf(stderr, "FAIL frame %llu not captured\n", (unsigned long long)frames);
+                    ok = 0;
+                    break;
+                }
+            }
             const uint64_t digest = fnv(frame, (size_t)w * hh * 4, 0xcbf29ce484222325ull);
             all = fnv(&digest, sizeof digest, all);
-            fprintf(index, "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%016llx\n",
+            fprintf(index, "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%016llx\t%d\n",
                     (unsigned long long)frames, (unsigned long long)ops, a[1], a[2], a[3],
-                    a[4], w, hh, (unsigned long long)digest);
+                    a[4], w, hh, (unsigned long long)digest, depth24 ? 24 : 15);
             if (image_every > 0 && frames % (uint64_t)image_every == 0) {
                 snprintf(path, sizeof path, "%s/frame-%05llu.ppm", argv[2],
                          (unsigned long long)frames);

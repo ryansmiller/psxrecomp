@@ -13,15 +13,14 @@
  * Its high-resolution mirror cannot: the backend upscales native VRAM, so
  * areas the recording never redraws differ from the software capture. Every
  * backend starts the same way, so this does not affect a backend-to-backend
- * comparison. 24-bit display (FMV) is not modelled here
- * (gpu_display_is_depth24 is 0 in the fixture), also for every backend.
- * Frames are captured where the software renderer was asked to decode the
- * display (RENDER_DISPLAY_HIRES ops); RENDER_DISPLAY ops are skipped. */
+ * comparison. RGB888 scanout is reconstructed from the native VRAM mirror
+ * using its recorded CRTC layout. RENDER_DISPLAY_HIRES captures 15-bit
+ * frames; RENDER_DISPLAY ops are skipped. */
 #define main rt_fixture_main
 #include "test_gl_render_thread.c"
 #undef main
 
-#include "gpu_render_record.h"
+#include "grr_scanout_replay.h"
 
 typedef struct {
     const uint8_t *p, *end;
@@ -123,9 +122,9 @@ int main(int argc, char **argv) {
     grr_take(&r, magic, sizeof magic);
     const uint32_t version = (uint32_t)grr_i32(&r);
     const uint32_t state_size = (uint32_t)grr_i32(&r);
-    if (!data || r.bad || memcmp(magic, GRR_MAGIC, 8) != 0 || version != GRR_VERSION ||
+    if (!data || r.bad || memcmp(magic, GRR_MAGIC, 8) != 0 || !grr_version_supported(version) ||
         (size_t)(r.end - r.p) < state_size) {
-        fprintf(stderr, "FAIL %s is not a version %u renderer recording\n", argv[1], GRR_VERSION);
+        fprintf(stderr, "FAIL %s is not a supported renderer recording\n", argv[1]);
         return 2;
     }
     GrrState opening;
@@ -162,8 +161,8 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof path, "%s/frames.tsv", argv[2]);
     FILE *index = fopen(path, "w");
     if (!index) { fprintf(stderr, "FAIL cannot write %s\n", path); return 2; }
-    fprintf(index, "frame\top\tx\ty\tw\th\twidth\theight\tdigest\n");
-    const size_t frame_cap = (size_t)1024 * scale * 512 * scale;
+    fprintf(index, "frame\top\tx\ty\tw\th\twidth\theight\tdigest\tdepth\n");
+    const size_t frame_cap = (size_t)1024 * scale * PSX_DISPLAY_PRESENT_MAX_HEIGHT * scale;
     uint32_t *frame = (uint32_t *)malloc(frame_cap * 4);
     static uint16_t pixels[1024 * 512];
     uint64_t ops = 0, frames = 0, all = 0xcbf29ce484222325ull;
@@ -171,7 +170,7 @@ int main(int argc, char **argv) {
     while (ok) {
         uint8_t code;
         grr_take(&r, &code, 1);
-        if (r.bad || code >= GRR_OP_COUNT) { fprintf(stderr, "FAIL truncated at op %llu\n",
+        if (r.bad || code >= GRR_OP_COUNT || (version == 1u && code >= GRR_DISPLAY_MODE)) { fprintf(stderr, "FAIL truncated at op %llu\n",
                                                      (unsigned long long)ops); ok = 0; break; }
         if (code == GRR_END) break;
         if (code == GRR_UNSUPPORTED) { fprintf(stderr, "FAIL unsupported op\n"); ok = 0; break; }
@@ -244,19 +243,54 @@ int main(int argc, char **argv) {
         case GRR_RENDER_DISPLAY:
             for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
             break;
+        case GRR_DISPLAY_MODE:
+            for (int i = 0; i < 5; ++i) a[i] = grr_i32(&r);
+            if (r.bad || !grr_display_mode_valid(a)) {
+                fprintf(stderr, "FAIL invalid display mode\n");
+                ok = 0;
+                break;
+            }
+            test_display_info.depth24 = a[0] != 0;
+            test_display_info.display_x = (uint32_t)a[1];
+            test_display_info.display_y = (uint32_t)a[2];
+            test_display_info.width = (uint32_t)a[3];
+            test_display_info.height = (uint32_t)a[4];
+            gr_display_mode_changed();
+            break;
+        case GRR_SCANOUT_RGB888:
         case GRR_RENDER_DISPLAY_HIRES: {
-            for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
-            const int w = a[3] * scale, h = a[4] * scale;
-            if (w <= 0 || h <= 0 || (size_t)w * h > frame_cap) break;
-            memset(frame, 0, (size_t)w * h * 4);
-            const int got = gl_renderer_capture_display_hires(frame, w * 4, a[1], a[2],
-                                                               a[3], a[4]);
-            check(got != 0, "frame captured");
+            const int depth24 = code == GRR_SCANOUT_RGB888;
+            int w, h;
+            if (depth24) {
+                PsxDepth24Frame scanout;
+                const uint16_t *image = grr_read_scanout(&r.p, r.end, &scanout, vram, staging);
+                if (!image || !test_display_info.depth24 ||
+                    (size_t)scanout.width * scanout.height > frame_cap) {
+                    fprintf(stderr, "FAIL invalid RGB888 scanout\n");
+                    ok = 0;
+                    break;
+                }
+                a[1] = (int)scanout.x;
+                a[2] = (int)scanout.y;
+                a[3] = w = (int)scanout.width;
+                a[4] = h = (int)scanout.height;
+                /* The RGB888 mode keeps the live packed pixels in CPU VRAM. */
+                psx_depth24_render_frame(image, &scanout, frame);
+            } else {
+                for (int i = 0; i < 6; ++i) a[i] = grr_i32(&r);
+                w = a[3] * scale;
+                h = a[4] * scale;
+                if (w <= 0 || h <= 0 || (size_t)w * h > frame_cap) break;
+                memset(frame, 0, (size_t)w * h * 4);
+                const int got = gl_renderer_capture_display_hires(frame, w * 4, a[1], a[2],
+                                                                   a[3], a[4]);
+                check(got != 0, "frame captured");
+            }
             const uint64_t digest = fnv(frame, (size_t)w * h * 4, 0xcbf29ce484222325ull);
             all = fnv(&digest, sizeof digest, all);
-            fprintf(index, "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%016llx\n",
+            fprintf(index, "%llu\t%llu\t%d\t%d\t%d\t%d\t%d\t%d\t%016llx\t%d\n",
                     (unsigned long long)frames, (unsigned long long)ops, a[1], a[2], a[3],
-                    a[4], w, h, (unsigned long long)digest);
+                    a[4], w, h, (unsigned long long)digest, depth24 ? 24 : 15);
             if (image_every > 0 && frames % (uint64_t)image_every == 0) {
                 snprintf(path, sizeof path, "%s/frame-%05llu.ppm", argv[2],
                          (unsigned long long)frames);

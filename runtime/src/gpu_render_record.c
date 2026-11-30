@@ -2,6 +2,7 @@
  * See gpu_render_record.h for the file format. */
 
 #include "gpu_render_record.h"
+#include "gpu.h"
 #include "gpu_render.h"
 #include "gpu_sw_renderer.h"
 
@@ -21,6 +22,9 @@ static int g_failed;
 static const GpuRenderBackend *g_real;
 static GpuRenderBackend g_recording;
 static uint64_t g_counts[GRR_OP_COUNT];
+static int g_display_mode[5];
+
+_Static_assert(sizeof(PsxDepth24Frame) == 96, "RGB888 recording payload");
 
 static void put(const void *data, size_t size) {
     if (g_file && fwrite(data, 1, size, g_file) != size) g_failed = 1;
@@ -40,6 +44,46 @@ static void ints(int count, ...) {
         put(&value, sizeof value);
     }
     va_end(args);
+}
+
+/* GP1 can move or resize the display between mode writes. Capture the
+ * live rectangle before transfers so replay classifies movie uploads with
+ * the same display band as the original renderer. */
+static void record_display_mode(void) {
+    GpuDisplayInfo di;
+    gpu_get_display_info(&di);
+    const int next[5] = {di.depth24, (int)di.display_x, (int)di.display_y,
+                         (int)di.width, (int)di.height};
+    if (!di.depth24 && !g_display_mode[0]) return;
+    if (memcmp(next, g_display_mode, sizeof next) == 0) return;
+    op(GRR_DISPLAY_MODE);
+    ints(5, next[0], next[1], next[2], next[3], next[4]);
+    memcpy(g_display_mode, next, sizeof next);
+}
+
+static void r_display_mode_changed(void) {
+    record_display_mode();
+    if (g_real->display_mode_changed) g_real->display_mode_changed();
+}
+
+void gr_record_depth24_frame(const PsxDepth24Frame *frame) {
+    if (!g_file || !frame->width || !frame->height) return;
+    uint32_t upload[4];
+    upload[3] = gpu_vram_upload_prefix(&upload[0], &upload[1], &upload[2]);
+    const uint16_t *vram = upload[3] ? gpu_get_vram() : NULL;
+    record_display_mode();
+    op(GRR_SCANOUT_RGB888);
+    put(frame, sizeof *frame);
+    put(upload, sizeof upload);
+    for (uint32_t done = 0; done < upload[3];) {
+        const uint32_t x = (upload[0] + done % upload[2]) & 1023u;
+        const uint32_t y = (upload[1] + done / upload[2]) & 511u;
+        uint32_t count = upload[2] - done % upload[2];
+        if (count > 1024u - x) count = 1024u - x;
+        if (count > upload[3] - done) count = upload[3] - done;
+        put(vram + y * 1024u + x, (size_t)count * sizeof *vram);
+        done += count;
+    }
 }
 
 static int put_state(void) {
@@ -156,6 +200,7 @@ static uint16_t r_vram_read(int x, int y) {
     return result;
 }
 static void r_transfer_in(int x, int y, int w, int h, const uint16_t *data) {
+    record_display_mode();
     op(GRR_TRANSFER_IN); ints(4, x, y, w, h);
     if (w > 0 && h > 0) put(data, (size_t)w * h * sizeof *data);
     g_real->vram_transfer_in(x, y, w, h, data);
@@ -219,6 +264,7 @@ int gr_record_start(const char *path) {
     setvbuf(g_file, NULL, _IOFBF, 1 << 20);
     g_failed = 0;
     memset(g_counts, 0, sizeof g_counts);
+    memset(g_display_mode, 0, sizeof g_display_mode);
     const uint32_t version = GRR_VERSION;
     put(GRR_MAGIC, 8);
     put(&version, sizeof version);
@@ -253,6 +299,7 @@ int gr_record_start(const char *path) {
     WRAP(draw_shaded_line, r_shaded_line);
     WRAP(render_display, r_render_display);
     WRAP(render_display_hires, r_render_display_hires);
+    g_recording.display_mode_changed = r_display_mode_changed;
     WRAP(vram_write, r_vram_write);
     WRAP(vram_read, r_vram_read);
     WRAP(vram_transfer_in, r_transfer_in);
@@ -270,6 +317,7 @@ int gr_record_start(const char *path) {
 #undef WRAP
     gr_backend_table_replace(&g_recording);
     gr_record_hooks(note_batch, gr_record_stop);
+    record_display_mode();
     return 1;
 }
 

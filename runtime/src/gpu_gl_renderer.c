@@ -5648,26 +5648,8 @@ static int depth24_is_fb_transfer(int x, int y, int w, int h) {
     if (!ctx_depth24() || w <= 0 || h <= 0) return 0;
     GpuDisplayInfo di;
     gpu_get_display_info(&di);
-    int fb_w = (int)((di.width * 3u + 1u) / 2u); /* RGB W → halfwords */
-    int fb_h = (int)di.height;
-    if (fb_w < 8) fb_w = 8;
-    if (fb_h < 1) fb_h = 1;
-    /* Classic VRAM texture pages. The area heuristic below treats 256×256 as
-     * "half of a 320-wide RGB888 FB" (480×240/2) and would skip staging them
-     * during FMV — TM4 post-intro loading text then samples an empty FBO. */
-    if (w <= 256 && h <= 256) return 0;
-    /* Must target the CRTC scanout band (halfword coords). */
-    {
-        int dx = (int)(di.display_x & 1023u);
-        int dy = (int)(di.display_y & 511u);
-        int x0 = x & (VRAM_W - 1), y0 = y & (VRAM_H - 1);
-        if (x0 + w <= dx || x0 >= dx + fb_w || y0 + h <= dy || y0 >= dy + fb_h)
-            return 0;
-    }
-    /* MotK: 768×128 class blits; allow slack. */
-    if (h >= fb_h - 8 && h <= fb_h + 16 && w >= (fb_w * 3) / 4) return 1;
-    if ((int64_t)w * (int64_t)h >= ((int64_t)fb_w * fb_h) / 2) return 1;
-    return 0;
+    return psx_depth24_is_movie_upload((int)(di.display_x & 1023u), (int)(di.display_y & 511u),
+                                       (int)di.width, (int)di.height, x, y, w, h);
 }
 
 /* Remember only the depth24 scanout band for clear-on-leave. Used after a

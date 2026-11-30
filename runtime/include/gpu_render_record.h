@@ -35,12 +35,22 @@
  *   BATCH_BEGIN, BATCH_END, BATCH_SYNC, UNSUPPORTED: no fields
  *   WIDE_CONFIGURE width offset | WIDE_SET_VIEW on shift left right
  *   WIDE_SET_TARGET base_x | WIDE_DISABLE_TARGET: no fields
+ *   DISPLAY_MODE depth24 x y w h (v2)
+ *   SCANOUT_RGB888 x y width height origin_y rows skip_y visible_width,
+ *                   64 bytes of physical VRAM row mask, then the in-flight
+ *                   upload prefix (x y width count, then count uint16
+ *                   words in row order) (v2)
  * The wide view and target setters run every frame even when widescreen is
  * off. Wide surfaces are outside the snapshot, so drawing into them, and
  * renderer re-initialization, are recorded as UNSUPPORTED and replay tools
  * reject the recording. */
 
 #include <stdint.h>
+#include "display_scanout.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
 
 enum {
     GRR_END = 0,
@@ -54,11 +64,32 @@ enum {
     GRR_BATCH_BEGIN, GRR_BATCH_END, GRR_BATCH_SYNC, GRR_UNSUPPORTED,
     GRR_WIDE_CONFIGURE, GRR_WIDE_SET_VIEW, GRR_WIDE_SET_TARGET,
     GRR_WIDE_DISABLE_TARGET,
+    GRR_DISPLAY_MODE, GRR_SCANOUT_RGB888,
     GRR_OP_COUNT
 };
 
 #define GRR_MAGIC "PSXGRR1"
-#define GRR_VERSION 1u
+#define GRR_VERSION 2u
+
+/* Version 1 contains only the earlier renderer opcodes. */
+static inline int grr_version_supported(uint32_t version) {
+    return version == 1u || version == GRR_VERSION;
+}
+
+static inline int grr_depth24_frame_valid(const PsxDepth24Frame *frame) {
+    return frame->x < 1024u && frame->y < 512u &&
+           frame->width && frame->width <= 1024u &&
+           frame->height && frame->height <= PSX_DISPLAY_PRESENT_MAX_HEIGHT &&
+           frame->origin_y <= frame->height &&
+           frame->rows <= frame->height - frame->origin_y &&
+           frame->skip_y < 512u && frame->visible_width <= frame->width;
+}
+
+static inline int grr_display_mode_valid(const int32_t mode[5]) {
+    return (uint32_t)mode[0] <= 1u && (uint32_t)mode[1] < 1024u &&
+           (uint32_t)mode[2] < 512u && (uint32_t)mode[3] <= 1024u &&
+           (uint32_t)mode[4] <= PSX_DISPLAY_PRESENT_MAX_HEIGHT;
+}
 
 /* Starts recording the software backend to path. Returns 0 when another
  * backend is active, the wide compositor is configured, a recording is
@@ -70,5 +101,10 @@ int gr_record_stop(void);
 int gr_record_active(void);
 /* Calls made per op since recording started. */
 uint64_t gr_record_count(int op);
+void gr_record_depth24_frame(const PsxDepth24Frame *frame);
+
+#ifdef __cplusplus
+}
+#endif
 
 #endif

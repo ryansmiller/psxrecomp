@@ -61,8 +61,9 @@ void gpu_vram_dirty_mark_rect(int x,int y,int w,int h){(void)x;(void)y;(void)w;(
 void gpu_vram_dirty_mark_all(void){}
 int psx_netplay_active(void){return 0;}
 const GpuRenderBackend *vk_backend_get(void){return NULL;}
-int gpu_display_is_depth24(void){return 0;}
-void gpu_get_display_info(GpuDisplayInfo *out){memset(out,0,sizeof(*out));out->width=320;out->height=240;}
+static GpuDisplayInfo test_display_info = {.width = 320, .height = 240};
+int gpu_display_is_depth24(void){return test_display_info.depth24;}
+void gpu_get_display_info(GpuDisplayInfo *out){*out = test_display_info;}
 /* Guest state the backend reads per primitive. It changes with every
  * primitive here, so a replay that read it live (instead of the value
  * captured when the primitive was recorded) would draw a different image. */
@@ -72,6 +73,10 @@ int psx_ws_prim_in_backdrop(void){return (g_prim_id % 3) == 0;}
 int psx_ws_prim_is_tagged(void){return (g_prim_id % 5) == 0;}
 int gpu_ws_nw_flat_backdrop_enabled(void){return 0;}
 int gpu_ws_background_requires_full_composite(void){return g_bg_full;}
+int gpu_ws_full_height_rows(int x0,int y0,int x1,int y1,int *row0,int *row1) {
+    (void)x0; (void)y0; (void)x1; (void)y1; (void)row0; (void)row1;
+    return 0;
+}
 int g_ws_tex_edge_pct=0;
 void psx_ws_dbg_gate_frame_snapshot(void){}
 void gpu_depth24_upload_span_reset(void){}

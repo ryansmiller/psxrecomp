@@ -2850,7 +2850,7 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
 
         # Metal surface backend parity: replays a renderer recording and
         # captures every displayed frame for comparison with the OpenGL
-        # replay (test_gpu_parity_replay.c). A manual tool; no test registered.
+        # replay (test_gpu_parity_replay.c).
         add_executable(metal_parity_replay tests/test_metal_parity_replay.c
             src/gpu_sw_renderer.c)
         target_include_directories(metal_parity_replay PRIVATE include src)
@@ -2868,6 +2868,24 @@ add_test(NAME sio_dualshock_config_replies_test COMMAND sio_dualshock_config_rep
         target_compile_options(gr_replay PRIVATE $<$<COMPILE_LANGUAGE:C>:-ffp-contract=off>)
         find_package(Python3 COMPONENTS Interpreter)
         if(Python3_FOUND)
+            if(TARGET SDL3::SDL3)
+                if(DEFINED sdl3_SOURCE_DIR)
+                    set(_scanout_sdl_include "${sdl3_SOURCE_DIR}/include")
+                else()
+                    set(_scanout_sdl_include "$<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>")
+                endif()
+                add_test(NAME gpu_depth24_parity_replay_test
+                    COMMAND "${Python3_EXECUTABLE}"
+                        "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gpu_parity_replay.py"
+                        --depth24 --metal-replay "$<TARGET_FILE:metal_parity_replay>"
+                        --cc "${CMAKE_C_COMPILER}"
+                        --sdl-include "${_scanout_sdl_include}"
+                        --sdl-library "$<TARGET_FILE:SDL3::SDL3>"
+                        --output "${CMAKE_CURRENT_BINARY_DIR}/gpu-depth24-parity-results")
+                set_tests_properties(gpu_depth24_parity_replay_test PROPERTIES
+                    LABELS "gpu;opengl;metal;hardware" TIMEOUT 180 SKIP_RETURN_CODE 77)
+                unset(_scanout_sdl_include)
+            endif()
             add_test(NAME metal_replay_random_test
                 COMMAND ${Python3_EXECUTABLE}
                     ${CMAKE_CURRENT_SOURCE_DIR}/tests/gen_gr_random.py

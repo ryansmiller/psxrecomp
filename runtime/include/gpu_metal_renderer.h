@@ -28,6 +28,9 @@ int metal_renderer_pgxp_stats(uint64_t *tested, uint64_t *expanded, uint64_t cle
 void metal_renderer_finish(void);
 void metal_renderer_submit_uploads(void);
 void metal_renderer_sync_cpu_scanout(void);
+/* Capture RGBA8 surface colours in the same basis as OpenGL's FBO readback. */
+int metal_renderer_capture_display_hires(uint32_t *out, int pitch,
+                                         int dx, int dy, int dw, int dh);
 /* Direct present: two IOSurface-backed CVPixelBufferRefs (index 0 and 1)
  * of at least width x height (BGRA) that the window's SDL textures wrap, or
  * NULL. The backend keeps ownership. present_direct writes display rect

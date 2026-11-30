@@ -23,6 +23,7 @@
 
 #include "psx_metal_timing.h"
 #include "gpu_metal_renderer.h"
+#include "gpu.h"
 #include "gpu_hd_textures.h"
 #include "gpu_sw_renderer.h"
 #include "crash_trace.h"
@@ -586,6 +587,43 @@ static id<MTLBuffer> s_raw, s_raw_scratch, s_staging, s_export_buf;
 static id<MTLCommandBuffer> s_command;
 static id<MTLCommandBuffer> s_submitted;
 static int s_upload_after_draws, s_upload_open;
+/* RGB888 bytes are visible to the CPU scanout during a movie. At the
+ * transition to 15-bit, reconstruct the movie band from native uploads
+ * made during the movie, using black where only movie bytes remain. */
+static int s_depth24;
+static int s_movie_x0, s_movie_y0, s_movie_x1, s_movie_y1;
+static uint8_t s_native_upload[VRAM_W * VRAM_H];
+
+static void reset_movie_band(void) {
+    s_movie_x0 = VRAM_W;
+    s_movie_y0 = VRAM_H;
+    s_movie_x1 = s_movie_y1 = 0;
+}
+
+static void note_movie_band(const GpuDisplayInfo *di) {
+    const int x = (int)(di->display_x & 1023u);
+    const int y = (int)(di->display_y & 511u);
+    int w = (int)((di->width * 3u + 1u) / 2u);
+    int h = (int)di->height;
+    if (w < 8) w = 8;
+    if (h < 1) h = 1;
+    if (x < s_movie_x0) s_movie_x0 = x;
+    if (y < s_movie_y0) s_movie_y0 = y;
+    if (x + w > s_movie_x1) s_movie_x1 = x + w < VRAM_W ? x + w : VRAM_W;
+    if (y + h > s_movie_y1) s_movie_y1 = y + h < VRAM_H ? y + h : VRAM_H;
+}
+
+static void note_native_upload(int x, int y, int w, int h, int native) {
+    if (w > VRAM_W) w = VRAM_W;
+    if (h > VRAM_H) h = VRAM_H;
+    x &= VRAM_W - 1;
+    const int first = w < VRAM_W - x ? w : VRAM_W - x;
+    for (int row = 0; row < h; ++row) {
+        uint8_t *marked = s_native_upload + ((y + row) & (VRAM_H - 1)) * VRAM_W;
+        memset(marked + x, native, (size_t)first);
+        if (w > first) memset(marked, native, (size_t)(w - first));
+    }
+}
 static id<MTLComputeCommandEncoder> s_encoder;
 static uint32_t s_staging_used;   /* bytes of s_staging reserved until completion */
 /* Offline field packs keep native VRAM on the CPU, as OpenGL does.
@@ -1043,6 +1081,8 @@ static void mb_init(uint16_t *vram) {
     sw_set_texture_filter(s_tex_filter != 0);
     s_precise_valid = s_perspective_valid = s_depth_valid = 0;
     s_drawn = s_upload_open = 0;
+    s_depth24 = 0;
+    reset_movie_band();
     s_cpu_stale = 0;
     s_stale_y0 = VRAM_H;
     s_stale_y1 = -1;
@@ -1980,7 +2020,8 @@ static int mb_render_display(uint32_t *out, int pitch, int dx, int dy, int dw, i
 
 /* Reads native rect (dx, dy, dw, dh) of src at internal resolution, wrapping
  * at src's size, as ARGB rows of out. */
-static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
+static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int dy, int dw, int dh,
+                       int raw_rgb) {
     if (!s_ready || dw <= 0 || dh <= 0) return 0;
     const int S = s_scale, w = dw * S, h = dh * S;
     const NSUInteger bytes = (NSUInteger)w * h * 4;
@@ -1995,7 +2036,7 @@ static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int
     id<MTLComputeCommandEncoder> e = encoder();
     [e setTexture:src atIndex:0];
     [e setBuffer:s_export_buf offset:0 atIndex:0];
-    op.flags = s_field_pack ? 2u : 0u;
+    op.flags = raw_rgb ? 2u : 0u;
     dispatch(s_export, &op, (NSUInteger)w, (NSUInteger)h);
     finish_for(MetalFinishExportDisplay);
     const uint32_t *rows = s_export_buf.contents;
@@ -2005,7 +2046,13 @@ static int export_rect(id<MTLTexture> src, uint32_t *out, int pitch, int dx, int
 }
 
 static int mb_render_display_hires(uint32_t *out, int pitch, int dx, int dy, int dw, int dh) {
-    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh);
+    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh, s_field_pack);
+}
+
+int metal_renderer_capture_display_hires(uint32_t *out, int pitch,
+                                         int dx, int dy, int dw, int dh) {
+    if (!out || (int64_t)pitch < (int64_t)dw * s_scale * 4) return 0;
+    return export_rect(s_hr, out, pitch, dx & (VRAM_W - 1), dy, dw, dh, 1);
 }
 
 /* ---- Direct present ------------------------------------------------------
@@ -2320,7 +2367,7 @@ static int mb_render_wide_display(uint32_t *out, int pitch, int base_x, int disp
     const int surf = wide_surface(base_x, 0);
     if (surf < 0) return 0;
     wide_blit_center(surf);
-    return export_rect(s_wide_tex[surf], out, pitch, 0, disp_y, s_wide_w, disp_h);
+    return export_rect(s_wide_tex[surf], out, pitch, 0, disp_y, s_wide_w, disp_h, s_field_pack);
 }
 
 static int mb_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh, int base_x) {
@@ -2330,12 +2377,13 @@ static int mb_wide_dump_full(uint32_t *out, int cap_pixels, int *ow, int *oh, in
     wide_blit_center(surf);
     *ow = W;
     *oh = H;
-    return export_rect(s_wide_tex[surf], out, W * 4, 0, 0, s_wide_w, VRAM_H);
+    return export_rect(s_wide_tex[surf], out, W * 4, 0, 0, s_wide_w, VRAM_H, s_field_pack);
 }
 
 static void mb_vram_write(int x, int y, uint16_t pixel) {
     ensure_cpu(MetalFinishWritePixel);
     sw_vram_write(x, y, pixel);
+    if (s_depth24) note_native_upload(x, y, 1, 1, 1);
     queue_upload(x, y, 1, 1, &pixel);
 }
 
@@ -2352,6 +2400,15 @@ static void mb_vram_transfer_in(int x, int y, int w, int h, const uint16_t *data
      * writes both GPU copies in order after earlier draws. Leave stale
      * CPU rows marked until a read needs the completed GPU result. */
     sw_vram_transfer_in(x, y, w, h, data);
+    if (s_depth24) {
+        GpuDisplayInfo di;
+        gpu_get_display_info(&di);
+        const int movie = psx_depth24_is_movie_upload(
+            (int)(di.display_x & 1023u), (int)(di.display_y & 511u),
+            (int)di.width, (int)di.height, x, y, w, h);
+        if (movie) note_movie_band(&di);
+        note_native_upload(x, y, w, h, !movie);
+    }
     queue_upload(x, y, w, h, data);
     s_upload_after_draws |= s_cpu_stale;
 }
@@ -2375,7 +2432,33 @@ static void mb_set_draw_offset(int x, int y) { sw_set_draw_offset(x, y); }
 
 static void mb_vram_upload_open(int open) { s_upload_open = open; }
 
-static void mb_display_mode_changed(void) {}
+static void mb_display_mode_changed(void) {
+    const int depth24 = gpu_display_is_depth24();
+    if (depth24 == s_depth24) return;
+    s_depth24 = depth24;
+    if (depth24) {
+        ensure_cpu(MetalFinishCpuDisplay);
+        reset_movie_band();
+        memset(s_native_upload, 0, sizeof s_native_upload);
+        return;
+    }
+
+    const int w = s_movie_x1 - s_movie_x0, h = s_movie_y1 - s_movie_y0;
+    if (w <= 0 || h <= 0) return;
+    ensure_cpu(MetalFinishCpuDisplay);
+    uint16_t *band = malloc((size_t)w * h * sizeof *band);
+    if (!band) psx_fatal_halt("Metal renderer: could not restore the 15-bit movie band");
+    for (int row = 0; row < h; ++row) {
+        const size_t offset = (size_t)(s_movie_y0 + row) * VRAM_W + s_movie_x0;
+        for (int col = 0; col < w; ++col)
+            band[(size_t)row * w + col] =
+                s_native_upload[offset + col] ? s_vram[offset + col] : 0;
+    }
+    queue_upload(s_movie_x0, s_movie_y0, w, h, band);
+    mark_stale(s_movie_y0, h);
+    free(band);
+    reset_movie_band();
+}
 
 static const GpuRenderBackend k_metal = {
     .name = "metal",

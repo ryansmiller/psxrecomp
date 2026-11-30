@@ -1,5 +1,10 @@
 /* Renderer-only fixtures do not link the game GPU or the texture pack loader. */
 #include "gpu_hd_textures.h"
+#include "gpu.h"
+
+GpuDisplayInfo metal_fixture_display_info;
+int gpu_display_is_depth24(void) { return metal_fixture_display_info.depth24; }
+void gpu_get_display_info(GpuDisplayInfo *out) { *out = metal_fixture_display_info; }
 
 int g_ws_bd_phase_mode, g_ws_bd_phase_thresh, g_ws_tex_edge_pct;
 int psx_ws_prim_is_tagged(void) { return 0; }

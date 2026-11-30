@@ -8,6 +8,7 @@
 #define PSXRECOMP_GPU_H
 
 #include <stdint.h>
+#include "display_scanout.h"
 
 typedef struct CPUState CPUState;
 
@@ -80,6 +81,12 @@ void gpu_depth24_present_row(const GpuDisplayInfo* di, uint32_t y, uint32_t* out
  * source rows staged. */
 uint32_t gpu_depth24_stage_scanout(const GpuDisplayInfo* di, uint32_t* buf,
                                    uint32_t w, uint32_t margin);
+PsxDepth24Frame gpu_depth24_scanout_frame(const GpuDisplayInfo *di, uint32_t w,
+                                          uint32_t margin);
+void gpu_depth24_render_frame(const PsxDepth24Frame *frame, uint32_t *buf);
+/* Scanout can see words from a GP0(A0) upload before the renderer receives
+ * the completed rectangle. Returns the number of words already written. */
+uint32_t gpu_vram_upload_prefix(uint32_t *x, uint32_t *y, uint32_t *width);
 /* Depth24: RGB columns covered by CPU→VRAM uploads since the last reset.
  * Returns 0 when no uploads yet, crtc_w when coverage is full/unknown-beyond,
  * else the covered RGB width. Present black-fills [limit, crtc_w) without
