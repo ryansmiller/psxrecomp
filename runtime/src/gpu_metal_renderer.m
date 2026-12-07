@@ -571,6 +571,13 @@ static NSString *const k_source =
     "        rgb = clamp(rgb, 0.0, 1.0);\n"
     "    }\n"
     "    return float4(rgb, (stp != 0u || (f & 256u)) ? 1.0 : 0.0);\n"
+    "}\n"
+    "vertex float4 msaa_seed_vs(uint vid [[vertex_id]]) {\n"
+    "    float2 p = float2((vid == 1u) ? 3.0 : -1.0, (vid == 2u) ? -3.0 : 1.0);\n"
+    "    return float4(p, 0.0, 1.0);\n"
+    "}\n"
+    "fragment float4 msaa_seed_fs(float4 pos [[position]], texture2d<float> src [[texture(0)]]) {\n"
+    "    return src.read(uint2(pos.xy));\n"
     "}\n";
 
 static id<MTLDevice> s_device;
@@ -579,6 +586,10 @@ static id<MTLComputePipelineState> s_fill, s_upload, s_gather, s_scatter, s_expo
     s_export_present, s_resolve_present, s_fxaa_present, s_wide_fill, s_wide_feedback, s_wide_center,
     s_wide_resample;
 static id<MTLRenderPipelineState> s_draw, s_draw_depth, s_write_depth;
+static id<MTLRenderPipelineState> s_draw_msaa, s_draw_depth_msaa, s_write_depth_msaa,
+    s_msaa_seed, s_msaa_seed_depth;
+static id<MTLTexture> s_hr_msaa;
+static int s_msaa_requested = 1, s_msaa_dirty;
 static id<MTLDepthStencilState> s_no_depth_test, s_test_depth, s_store_depth;
 static id<MTLRenderCommandEncoder> s_render;
 static int s_render_has_depth;
@@ -688,6 +699,13 @@ void metal_renderer_pgxp_present(void) { depth_request_clear(DCLR_PRESENT); }
 static float s_precise[3][2], s_perspective_q[3];
 static int s_tex_filter;   /* [video] texture_filtering: 0 nearest, 1 bilinear, 2 stable, 3 xBR */
 static int s_dither_bit, s_dither_mode = 1;   /* as gpu_gl_renderer.c: native-grid dithering */
+static int msaa_samples(void) {
+    return (s_msaa_requested > 1 && s_scale > 1 && s_hr_msaa != nil) ? s_msaa_requested : 1;
+}
+
+void metal_renderer_set_dithering(int mode) {
+    s_dither_mode = mode < 0 ? 0 : mode > 2 ? 2 : mode;
+}
 
 static id<MTLComputePipelineState> pipeline(id<MTLLibrary> library, NSString *name) {
     NSError *error = nil;
@@ -746,6 +764,42 @@ static int device_ready(void) {
     s_draw_depth = [s_device newRenderPipelineStateWithDescriptor:rd error:&error];
     rd.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
     s_write_depth = [s_device newRenderPipelineStateWithDescriptor:rd error:&error];
+    const char *dither_env = getenv("PSX_DITHERING");
+    if (dither_env) metal_renderer_set_dithering(atoi(dither_env));
+    const char *msaa_env = getenv("PSX_METAL_MSAA");
+    if (msaa_env) {
+        const int req = atoi(msaa_env);
+        if (req >= 4 && [s_device supportsTextureSampleCount:4])
+            s_msaa_requested = 4;
+        else if (req >= 2 && [s_device supportsTextureSampleCount:2])
+            s_msaa_requested = 2;
+    }
+    if (s_msaa_requested > 1) {
+        MTLRenderPipelineDescriptor *md = [MTLRenderPipelineDescriptor new];
+        md.vertexFunction = [library newFunctionWithName:@"draw_vs"];
+        md.fragmentFunction = [library newFunctionWithName:@"draw_fs"];
+        md.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        md.rasterSampleCount = (NSUInteger)s_msaa_requested;
+        s_draw_msaa = [s_device newRenderPipelineStateWithDescriptor:md error:&error];
+        md.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        s_draw_depth_msaa = [s_device newRenderPipelineStateWithDescriptor:md error:&error];
+        md.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+        s_write_depth_msaa = [s_device newRenderPipelineStateWithDescriptor:md error:&error];
+        MTLRenderPipelineDescriptor *sd = [MTLRenderPipelineDescriptor new];
+        sd.vertexFunction = [library newFunctionWithName:@"msaa_seed_vs"];
+        sd.fragmentFunction = [library newFunctionWithName:@"msaa_seed_fs"];
+        sd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        sd.rasterSampleCount = (NSUInteger)s_msaa_requested;
+        s_msaa_seed = [s_device newRenderPipelineStateWithDescriptor:sd error:&error];
+        sd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        s_msaa_seed_depth = [s_device newRenderPipelineStateWithDescriptor:sd error:&error];
+        if (!s_draw_msaa || !s_draw_depth_msaa || !s_write_depth_msaa ||
+            !s_msaa_seed || !s_msaa_seed_depth) {
+            fprintf(stderr, "psxrecomp: Metal %dx MSAA unavailable; falling back to 1x\n",
+                    s_msaa_requested);
+            s_msaa_requested = 1;
+        }
+    }
     MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
     ds.depthCompareFunction = MTLCompareFunctionAlways;
     s_no_depth_test = [s_device newDepthStencilStateWithDescriptor:ds];
@@ -781,6 +835,21 @@ static int allocate(void) {
                                MTLTextureUsageRenderTarget;
     s_hr = image(s_scale, rw);
     s_scratch = image(s_scale, rw);
+    s_hr_msaa = nil;
+    s_msaa_dirty = 0;
+    if (s_msaa_requested > 1 && s_scale > 1) {
+        MTLTextureDescriptor *md =
+            [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm
+                                                               width:(NSUInteger)VRAM_W * s_scale
+                                                              height:(NSUInteger)VRAM_H * s_scale
+                                                           mipmapped:NO];
+        md.textureType = MTLTextureType2DMultisample;
+        md.sampleCount = (NSUInteger)s_msaa_requested;
+        md.storageMode = MTLStorageModePrivate;
+        md.usage = MTLTextureUsageRenderTarget;
+        s_hr_msaa = [s_device newTextureWithDescriptor:md];
+        s_msaa_dirty = s_hr_msaa != nil;
+    }
     s_depth = nil;
     s_depth_alloc_failed = s_depth_used = 0;
     s_depth_needs_clear = 1;
@@ -864,6 +933,10 @@ static int depth_for_triangle(int semi, int projected) {
         MTLTextureDescriptor *d = [MTLTextureDescriptor
             texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
             width:s_hr.width height:s_hr.height mipmapped:NO];
+        if (msaa_samples() > 1) {
+            d.textureType = MTLTextureType2DMultisample;
+            d.sampleCount = (NSUInteger)msaa_samples();
+        }
         d.storageMode = MTLStorageModePrivate;
         d.usage = MTLTextureUsageRenderTarget;
         s_depth = [s_device newTextureWithDescriptor:d];
@@ -882,9 +955,18 @@ static id<MTLRenderCommandEncoder> render(int depth_tested) {
             s_encoder = nil;
         }
         MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
-        pass.colorAttachments[0].texture = s_hr;
-        pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
-        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        const int use_msaa = msaa_samples() > 1;
+        const int need_seed = use_msaa && s_msaa_dirty;
+        if (use_msaa) {
+            pass.colorAttachments[0].texture = s_hr_msaa;
+            pass.colorAttachments[0].resolveTexture = s_hr;
+            pass.colorAttachments[0].loadAction = need_seed ? MTLLoadActionDontCare : MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStoreAndMultisampleResolve;
+        } else {
+            pass.colorAttachments[0].texture = s_hr;
+            pass.colorAttachments[0].loadAction = MTLLoadActionLoad;
+            pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        }
         s_render_has_depth = s_pgxp_depth && s_depth && (depth_tested || !s_depth_needs_clear);
         if (s_render_has_depth) {
             pass.depthAttachment.texture = s_depth;
@@ -898,6 +980,15 @@ static id<MTLRenderCommandEncoder> render(int depth_tested) {
             }
         }
         s_render = [command() renderCommandEncoderWithDescriptor:pass];
+        if (need_seed) {
+            [s_render setViewport:(MTLViewport){0, 0, s_hr.width, s_hr.height, 0, 1}];
+            [s_render setScissorRect:(MTLScissorRect){0, 0, s_hr.width, s_hr.height}];
+            [s_render setRenderPipelineState:s_render_has_depth ? s_msaa_seed_depth : s_msaa_seed];
+            if (s_render_has_depth) [s_render setDepthStencilState:s_no_depth_test];
+            [s_render setFragmentTexture:s_hr atIndex:0];
+            [s_render drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+            s_msaa_dirty = 0;
+        }
         [s_render setFragmentBuffer:s_raw offset:0 atIndex:0];
     }
     return s_render;
@@ -1039,6 +1130,7 @@ static void queue_upload(int x, int y, int w, int h, const uint16_t *data) {
     [e setBuffer:s_raw offset:0 atIndex:0];
     [e setBuffer:s_staging offset:0 atIndex:2];
     dispatch(s_upload, &op, (NSUInteger)w * s_scale, (NSUInteger)h * s_scale);
+    s_msaa_dirty = 1;
 }
 
 /* ---- GpuRenderBackend --------------------------------------------------- */
@@ -1169,6 +1261,7 @@ static void mb_fill_rect(int x, int y, int w, int h, uint16_t color) {
     [e setTexture:s_hr atIndex:0];
     [e setBuffer:s_raw offset:0 atIndex:0];
     dispatch(s_fill, &op, (NSUInteger)w * s_scale, (NSUInteger)h * s_scale);
+    s_msaa_dirty = 1;
     if (s_field_pack) sw_fill_rect(x, y, w, h, color);
     mark_stale(op.y, h);
     gpu_vram_dirty_mark_rect(op.x, op.y, w, h);
@@ -1197,6 +1290,7 @@ static void copy_rows(const MetalOp *base, int row0, int rows) {
     [e setTexture:s_scratch atIndex:1];
     dispatch(s_gather, &op, (NSUInteger)op.w * s_scale, (NSUInteger)rows * s_scale);
     dispatch(s_scatter, &op, (NSUInteger)op.w * s_scale, (NSUInteger)rows * s_scale);
+    s_msaa_dirty = 1;
 }
 
 static void mb_copy_rect(int src_x, int src_y, int dst_x, int dst_y, int w, int h) {
@@ -1672,7 +1766,9 @@ static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth, 
     const int S = s_scale;
     if (depth) depth_before_triangle();
     id<MTLRenderCommandEncoder> e = render(depth);
-    [e setRenderPipelineState:s_render_has_depth ? s_draw_depth : s_draw];
+    const int use_msaa = msaa_samples() > 1;
+    [e setRenderPipelineState:use_msaa ? (s_render_has_depth ? s_draw_depth_msaa : s_draw_msaa)
+                                       : (s_render_has_depth ? s_draw_depth : s_draw)];
     [e setDepthStencilState:depth ? s_test_depth : s_no_depth_test];
     MTLScissorRect sc = {
         (NSUInteger)(s_clip[0] < 0 ? 0 : s_clip[0]) * S,
@@ -1698,7 +1794,7 @@ static void draw(const MetalVtx *v, int n, int line, const int b[4], int depth, 
          * matching OpenGL's depth restore pass. */
         u.zbias = 0.0f;
         u.depth_only = 1;
-        [e setRenderPipelineState:s_write_depth];
+        [e setRenderPipelineState:use_msaa ? s_write_depth_msaa : s_write_depth];
         [e setDepthStencilState:s_store_depth];
         [e setVertexBytes:&u length:sizeof u atIndex:1];
         [e setFragmentBytes:&u length:sizeof u atIndex:1];

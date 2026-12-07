@@ -61,10 +61,20 @@ extern "C" PSXPgxpSessionArm psx_pgxp_session_arm(
     const float default_tolerance = 0.5f;
     const int default_position_fallback = 1;
 #endif
-    pgxp_set_tolerance(config->tolerance_set ? config->tolerance : default_tolerance);
-    pgxp_set_position_fallback(config->position_fallback_set ?
-                                config->position_fallback : default_position_fallback);
-    pgxp_set_preserve_projection(config->preserve_projection);
+    float tolerance = config->tolerance_set ? config->tolerance : default_tolerance;
+    if (const char* env_tol = std::getenv("PSX_PGXP_TOLERANCE")) {
+        if (*env_tol) tolerance = static_cast<float>(std::strtod(env_tol, nullptr));
+    }
+    int position_fallback = config->position_fallback_set ?
+        config->position_fallback : default_position_fallback;
+    const int env_fb = psx_pgxp_session_env_flag(std::getenv("PSX_PGXP_POSITION_FALLBACK"));
+    if (env_fb >= 0) position_fallback = env_fb;
+    int preserve_projection = config->preserve_projection;
+    const int env_ppp = psx_pgxp_session_env_flag(std::getenv("PSX_PGXP_PRESERVE_PROJECTION"));
+    if (env_ppp >= 0) preserve_projection = env_ppp;
+    pgxp_set_tolerance(tolerance);
+    pgxp_set_position_fallback(position_fallback);
+    pgxp_set_preserve_projection(preserve_projection);
     pgxp_set_culling(arm.culling);
     gte_geometry_correction_set(arm.geometry);
     gpu_texture_correction_set(arm.texture);
