@@ -11574,6 +11574,9 @@ static void host_look_apply_live(void) {
     if (g_gl_active) hw_renderer()->set_fmv_filter(g_video_fmv_filter);
     g_video_dithering = resolve_host_dithering(look.dithering);
     if (g_gl_active) hw_renderer()->set_dithering(g_video_dithering);
+#ifdef PSX_METAL_RENDERER
+    if (gr_backend() == GR_BACKEND_METAL) metal_renderer_set_dithering(g_video_dithering);
+#endif
     const PsxHostPostLook post = psx_host_enh_resolve_post(&g_title_post_look, &req);
     g_video_post_aa = g_video_post_aa_env >= 0 ? g_video_post_aa_env : post.antialiasing;
     g_video_bloom = post.bloom;
@@ -18751,7 +18754,13 @@ void ovl_look_service(void) {
     const int dither = g_ovl_sess_dither.exchange(-1);
     if (aa < 0 && dither < 0) return;
     if (aa >= 0) { g_video_post_aa = aa; (void)hw_renderer()->set_post_aa(aa); }
-    if (dither >= 0) { g_video_dithering = dither; hw_renderer()->set_dithering(dither); }
+    if (dither >= 0) {
+        g_video_dithering = dither;
+        hw_renderer()->set_dithering(dither);
+#ifdef PSX_METAL_RENDERER
+        if (gr_backend() == GR_BACKEND_METAL) metal_renderer_set_dithering(dither);
+#endif
+    }
 }
 
 int ovl_window_scale_now(void) {
@@ -22571,6 +22580,9 @@ session_reboot:
     if (const char* e = std::getenv("PSX_ACCURATE_BLENDING")) g_video_accurate_blending = (*e && *e != '0');
     gl_renderer_set_accurate_blending(g_video_accurate_blending);
     hw_renderer()->set_dithering(g_video_dithering);
+#ifdef PSX_METAL_RENDERER
+    if (gr_backend() == GR_BACKEND_METAL) metal_renderer_set_dithering(g_video_dithering);
+#endif
     gl_renderer_set_pgxp_color_perspective(g_video_pgxp_color_correction);
     gl_renderer_set_pgxp_seam(g_video_pgxp_seam);
     if (const char* e = std::getenv("PSX_PGXP_DEPTH_THRESHOLD")) g_video_pgxp_depth_threshold = (float)std::atof(e);

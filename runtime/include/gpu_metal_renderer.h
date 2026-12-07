@@ -24,6 +24,8 @@ void metal_renderer_configure_pgxp(int depth, int colour, int seam, float thresh
 int metal_renderer_pgxp_render_wanted(void);
 void metal_renderer_pgxp_present(void);
 int metal_renderer_pgxp_stats(uint64_t *tested, uint64_t *expanded, uint64_t clears[5]);
+/* Dithering mode: 0 off (24-bit true color), 1 native-grid, 2 high-res grid. */
+void metal_renderer_set_dithering(int mode);
 /* Submits queued GPU work and waits for it. */
 void metal_renderer_finish(void);
 void metal_renderer_submit_uploads(void);
